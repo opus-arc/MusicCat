@@ -10,6 +10,19 @@ The 0.2 series was a ground-up rewrite. The logo and the original **Mcat Library
 format remain; the old multi-listener recording logic has been replaced by one
 deterministic state machine.
 
+## MIDI-only recording in 0.4
+
+Run `mcat -m` (or `mcat --midi-only`), then play tracks from the beginning.
+Each complete recording passes the same alignment and audio checks as `-r`.
+Transkun writes `Mcat Library/<Album>/midi/<Track>.mid`. Available artwork is
+saved alongside it as `Cover.jpg` and applied as the Finder folder icon when
+`fileicon` is installed. Repeated takes receive numbered filenames.
+
+This mode skips MusicXML and removes its temporary audio after every attempt,
+including interrupted recordings and failed transcriptions. A Transkun error
+is logged and recording continues with the next track. Earlier recordings in
+the library are preserved. Press Ctrl-C to finish queued transcriptions and exit.
+
 ## What 0.3 adds
 
 - A fully optional two-stage notation pipeline:
@@ -106,7 +119,8 @@ deterministic state machine.
 - Apple Music song transitions disabled: AutoMix and Crossfade combine adjacent
   tracks and cannot produce isolated, complete per-track recordings
 - Optional: fileicon, used only to apply album artwork as the Finder folder icon
-- Optional: Transkun CLI, discovered at runtime for WAV-to-MIDI transcription
+- Transkun CLI on `PATH` is required for `-m` and optional for `-r`.
+  Unset `MUSICCAT_DISABLE_TRANSKUN` if it was set to `1` before using `-m`.
 - Optional: `midiscribe`, a separately installed MIDI2ScoreTransformer checkout,
   and a separately downloaded model, discovered at runtime for MIDI-to-MusicXML
   conversion
@@ -149,6 +163,7 @@ not create `score/`.
 ## CLI
 
     mcat --record
+    mcat -m
     mcat --record-once
     mcat --output "/path/to/output"
     mcat --device "Apple Music Virtual Device"
@@ -179,7 +194,7 @@ track to the library.
 
 ## Preserved library format
 
-Successful recordings retain the original MusicCat organization:
+Archive mode (`-r` or `--record-once`) uses the original MusicCat organization:
 
     <output>/
       Mcat Library/
@@ -218,10 +233,10 @@ errors:
 | Track has no local source reference | Record it using player-position alignment and recommend downloading first |
 | Track starts cleanly | Record pre-roll; correlate a normal file when available or use player-position alignment |
 | A few timed-out Music queries | Continue the current attempt |
-| Confirmed pause, seek, long stall, early switch, or app exit | Stop and isolate that capture |
+| Confirmed pause, seek, long stall, early switch, or app exit | Isolate that capture in archive mode or discard it in MIDI-only mode |
 | Natural end followed by pause or the next track | Validate and publish |
-| Transkun missing | Publish audio normally and skip MIDI silently |
-| Transkun invocation fails | Keep the published audio and log a non-fatal warning |
+| Transkun missing or disabled | Archive mode publishes audio. MIDI-only mode reports the missing prerequisite at startup |
+| Transkun invocation fails | Log the error and continue. Archive mode keeps its published audio |
 | midiscribe CLI or model missing | Keep audio/MIDI and do not create a score folder |
 | midiscribe conversion fails | Keep audio/MIDI and log a non-fatal warning |
 | Wrong/missing device, SoX exit, unwritable output, FFmpeg failure | Stop service with a non-zero exit |

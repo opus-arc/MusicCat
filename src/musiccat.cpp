@@ -5,6 +5,7 @@
 #include <cctype>
 #include <cerrno>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
@@ -198,6 +199,11 @@ bool executable_exists(const std::string& name) {
         if (access(candidate.c_str(), X_OK) == 0) return true;
     }
     return false;
+}
+
+bool transkun_available() {
+    const char* disabled = std::getenv("MUSICCAT_DISABLE_TRANSKUN");
+    return (!disabled || std::string_view(disabled) != "1") && executable_exists("transkun");
 }
 
 std::vector<std::string> audio_device_names() {
@@ -1080,10 +1086,166 @@ void Processor::run(std::stop_token stop) {
     }
 }
 
-void Processor::process(ProcessingJob job) {
-    if (!std::filesystem::is_regular_file(job.raw_flac)) {
-        throw std::runtime_error("recording file is missing: " + job.raw_flac.string());
+namespace {
+
+class ScopeExit {
+public:
+    explicit ScopeExit(std::function<void()> cleanup) : cleanup_(std::move(cleanup)) {}
+    ~ScopeExit() { cleanup_(); }
+    ScopeExit(const ScopeExit&) = delete;
+    ScopeExit& operator=(const ScopeExit&) = delete;
+
+private:
+    std::function<void()> cleanup_;
+};
+
+void remove_temporary_file(const std::filesystem::path& file, Logger& logger) {
+    std::error_code error;
+    std::filesystem::remove(file, error);
+    if (error) logger.error("Could not remove " + file.string() + ": " + error.message());
+}
+
+// Link a completed file into the library without replacing an earlier take.
+// Some removable volumes do not support hard links.
+bool publish_if_absent(const std::filesystem::path& staged, const std::filesystem::path& destination) {
+    std::error_code error;
+    std::filesystem::create_hard_link(staged, destination, error);
+    if (!error) return true;
+    if (error == std::errc::file_exists) return false;
+    return std::filesystem::copy_file(staged, destination, std::filesystem::copy_options::skip_existing);
+}
+
+bool has_complete_midi_tracks(const std::filesystem::path& file) {
+    std::ifstream input(file, std::ios::binary | std::ios::ate);
+    const auto end = input.tellg();
+    input.seekg(0);
+    std::array<unsigned char, 14> header{};
+    if (!input.read(reinterpret_cast<char*>(header.data()), header.size()) ||
+        std::memcmp(header.data(), "MThd\0\0\0\6", 8) != 0) return false;
+    const unsigned tracks = (header[10] << 8) | header[11];
+    for (unsigned i = 0; i < tracks; ++i) {
+        std::array<unsigned char, 8> chunk{};
+        if (!input.read(reinterpret_cast<char*>(chunk.data()), chunk.size()) ||
+            std::memcmp(chunk.data(), "MTrk", 4) != 0) return false;
+        std::uint32_t length = 0;
+        for (unsigned j = 4; j < chunk.size(); ++j) length = (length << 8) | chunk[j];
+        if (length == 0 || length > end - input.tellg()) return false;
+        input.seekg(length, std::ios::cur);
     }
+    return tracks > 0 && input.tellg() == end;
+}
+
+std::optional<std::filesystem::path> transcribe_midi(
+    const ProcessingJob& job, const std::filesystem::path& audio, const std::filesystem::path& midi_folder,
+    const std::string& name, Logger& logger, double leading_trim = 0.0,
+    std::optional<double> target_duration = std::nullopt) {
+    auto wav = job.raw_flac;
+    wav.replace_extension(".transkun.wav");
+    auto midi = job.raw_flac;
+    midi.replace_extension(".transkun.mid");
+    const ScopeExit cleanup([&] {
+        remove_temporary_file(wav, logger);
+        remove_temporary_file(midi, logger);
+    });
+
+    std::vector<std::string> args = {"ffmpeg", "-v", "error", "-y"};
+    if (leading_trim > 0.0) args.insert(args.end(), {"-ss", std::to_string(leading_trim)});
+    args.insert(args.end(), {"-i", audio.string()});
+    if (target_duration) args.insert(args.end(), {"-t", std::to_string(*target_duration)});
+    args.insert(args.end(), {"-map", "0:a:0", "-ar", "44100", "-ac", "2", "-c:a", "pcm_s16le", wav.string()});
+    run_process(args);
+    try {
+        run_process({"transkun", wav.string(), midi.string()}, true, std::chrono::hours(1));
+        if (!has_complete_midi_tracks(midi)) throw std::runtime_error("missing or incomplete MIDI output");
+    } catch (const std::exception& exception) {
+        logger.warn("Transkun failed for " + job.metadata.title + ": " + exception.what());
+        return std::nullopt;
+    }
+
+    std::filesystem::create_directories(midi_folder);
+    for (int take = 0; take < 10000; ++take) {
+        const auto stem = take == 0 ? name : name + " (" + std::to_string(take) + ")";
+        const auto destination = midi_folder / (stem + ".mid");
+        if (publish_if_absent(midi, destination)) {
+            logger.info("MIDI transcription: " + destination.string());
+            return destination;
+        }
+    }
+    throw std::runtime_error("cannot allocate a MIDI filename for " + name);
+}
+
+void write_cover(const ProcessingJob& job, const std::filesystem::path& destination, Logger& logger) {
+    const auto staged = std::filesystem::path(job.raw_flac.string() + ".cover.jpg");
+    const ScopeExit cleanup([&] { remove_temporary_file(staged, logger); });
+    run_process({"ffmpeg", "-v", "error", "-y", "-i", job.artwork.value().string(),
+                 "-frames:v", "1", staged.string()});
+    publish_if_absent(staged, destination);
+}
+
+void apply_folder_icon(const std::filesystem::path& folder, const std::filesystem::path& cover,
+                       Logger& logger) {
+    if (std::filesystem::is_regular_file(cover) && executable_exists("fileicon")) {
+        const auto result = run_process({"fileicon", "set", folder.string(), cover.string()}, false);
+        if (result.status != 0) logger.warn("Could not apply the cover to " + folder.string());
+    }
+}
+
+void keep_midi_cover(const ProcessingJob& job, const std::filesystem::path& midi_folder, Logger& logger) {
+    const auto cover = midi_folder / "Cover.jpg";
+    try {
+        if (!std::filesystem::exists(cover)) {
+            const auto album_cover = midi_folder.parent_path() / "Cover.jpg";
+            if (std::filesystem::is_regular_file(album_cover)) {
+                std::filesystem::copy_file(album_cover, cover, std::filesystem::copy_options::skip_existing);
+            } else if (job.artwork && std::filesystem::is_regular_file(*job.artwork)) {
+                write_cover(job, cover, logger);
+            }
+        }
+        apply_folder_icon(midi_folder, cover, logger);
+    } catch (const std::exception& exception) {
+        logger.warn("Could not save MIDI folder artwork for " + job.metadata.title + ": " + exception.what());
+    }
+}
+
+void transcribe_score(const ProcessingJob& job, const std::filesystem::path& midi,
+                      const std::filesystem::path& album, const std::string& name, Logger& logger) {
+    const char* disabled = std::getenv("MUSICCAT_DISABLE_MIDISCRIBE");
+    if (!disabled) disabled = std::getenv("MUSICCAT_DISABLE_MIDI2SCORE");
+    if ((disabled && std::string_view(disabled) == "1") || !executable_exists("midiscribe")) return;
+    if (run_process({"midiscribe", "--status"}, false, std::chrono::seconds(15)).status != 0) return;
+
+    auto score = job.raw_flac;
+    score.replace_extension(".midiscribe.musicxml");
+    const ScopeExit cleanup([&] { remove_temporary_file(score, logger); });
+    try {
+        run_process({"midiscribe", midi.string(), score.string(), "--title", job.metadata.title,
+                     "--composer", job.metadata.composer, "--artist", job.metadata.artist},
+                    true, std::chrono::hours(2));
+        if (!std::filesystem::is_regular_file(score) || std::filesystem::file_size(score) == 0) {
+            throw std::runtime_error("midiscribe did not create a MusicXML file");
+        }
+        const auto folder = album / "score";
+        std::filesystem::create_directories(folder);
+        const auto destination = unique_path(folder / (name + ".musicxml"));
+        move_file(score, destination);
+        apply_folder_icon(folder, album / "Cover.jpg", logger);
+        logger.info("Score transcription: " + destination.string());
+    } catch (const std::exception& exception) {
+        logger.warn("Optional midiscribe conversion failed: " + std::string(exception.what()));
+    }
+}
+
+} // namespace
+
+void Processor::process(ProcessingJob job) {
+    const bool midi_only = config_.mode == RecordingMode::midi_only;
+    const ScopeExit discard_midi_capture([&] {
+        if (midi_only) {
+            remove_temporary_file(job.raw_flac, logger_);
+            remove_temporary_file(job.raw_flac.string() + ".sox.log", logger_);
+            if (job.artwork) remove_temporary_file(*job.artwork, logger_);
+        }
+    });
     if (job.enrichment.valid()) {
         const std::string source_path = job.metadata.source_path;
         auto enrichment = job.enrichment.get();
@@ -1094,8 +1256,15 @@ void Processor::process(ProcessingJob job) {
             logger_.warn("Artwork unavailable: " + enrichment.artwork_error);
         }
     }
+    if (!std::filesystem::is_regular_file(job.raw_flac)) {
+        throw std::runtime_error("recording file is missing: " + job.raw_flac.string());
+    }
 
-    auto quarantine = [&](const std::string& reason) {
+    auto reject = [&](const std::string& reason) {
+        if (midi_only) {
+            logger_.warn("Discarded recording: " + job.metadata.title + " (" + reason + ")");
+            return;
+        }
         const auto folder = config_.output / "Mcat Library" / ".Rejected";
         std::filesystem::create_directories(folder);
         const std::string stem = sanitize_component(job.metadata.title) + "--" + reason_slug(reason);
@@ -1113,7 +1282,7 @@ void Processor::process(ProcessingJob job) {
 
     try {
     if (!job.candidate_complete) {
-        quarantine(job.disposition_reason);
+        reject(job.disposition_reason);
         return;
     }
 
@@ -1140,7 +1309,7 @@ void Processor::process(ProcessingJob job) {
         logger_.info("Player-position alignment: trim " + std::to_string(leading_trim) +
                      " s with conservative tail padding");
     } else if (!source_correlated) {
-        quarantine("playback beginning could not be aligned");
+        reject("playback beginning could not be aligned");
         return;
     }
 
@@ -1150,23 +1319,31 @@ void Processor::process(ProcessingJob job) {
     const double shortfall = job.metadata.duration_seconds - effective_duration;
     const double excess = effective_duration - job.metadata.duration_seconds;
     if (shortfall > 1.25 || excess > 5.0) {
-        quarantine("duration mismatch: expected " + std::to_string(job.metadata.duration_seconds) +
+        reject("duration mismatch: expected " + std::to_string(job.metadata.duration_seconds) +
                    "s, captured " + std::to_string(effective_duration) + "s after alignment");
         return;
     }
     const auto [mean_db, peak_db] = audio_levels(job.raw_flac, leading_trim);
     if (!std::isfinite(peak_db) || peak_db < -70.0) {
-        quarantine("captured audio is silent or below -70 dBFS");
+        reject("captured audio is silent or below -70 dBFS");
         return;
     }
     logger_.info("Audio QC: " + std::to_string(effective_duration) + " s, mean " +
                  std::to_string(mean_db) + " dBFS, peak " + std::to_string(peak_db) + " dBFS");
 
     const auto album_folder = config_.output / "Mcat Library" / sanitize_component(job.metadata.album);
+    const std::string requested_name = sanitize_component(job.metadata.title);
+    const auto midi_folder = album_folder / "midi";
+    if (midi_only) {
+        if (transcribe_midi(job, job.raw_flac, midi_folder, requested_name, logger_, leading_trim, target_duration)) {
+            keep_midi_cover(job, midi_folder, logger_);
+        }
+        return;
+    }
+
     const auto flac_folder = album_folder / "flac";
     std::filesystem::create_directories(flac_folder);
 
-    const std::string requested_name = sanitize_component(job.metadata.title);
     std::string final_name = requested_name;
     for (int suffix = 0; ; ++suffix) {
         if (suffix > 0) final_name = requested_name + " (" + std::to_string(suffix) + ")";
@@ -1216,93 +1393,21 @@ void Processor::process(ProcessingJob job) {
     if (has_artwork) {
         const auto cover = album_folder / "Cover.jpg";
         if (!std::filesystem::exists(cover)) {
-            const auto temp_cover = album_folder / ".Cover.mcat-tmp.jpg";
-            run_process({"ffmpeg", "-v", "error", "-y", "-i", job.artwork->string(),
-                         "-frames:v", "1", temp_cover.string()});
-            move_file(temp_cover, cover);
-            if (executable_exists("fileicon")) {
-                const auto icon_result = run_process({"fileicon", "set", album_folder.string(), cover.string()}, false);
-                if (icon_result.status != 0) logger_.warn("Could not apply the album folder icon");
-            }
+            write_cover(job, cover, logger_);
+            apply_folder_icon(album_folder, cover, logger_);
         }
     }
 
-    const char* disable_transkun = std::getenv("MUSICCAT_DISABLE_TRANSKUN");
-    if ((!disable_transkun || std::string(disable_transkun) != "1") &&
-        executable_exists("transkun")) {
-        const auto transcription_wav =
-            job.raw_flac.parent_path() / (job.raw_flac.stem().string() + ".transkun.wav");
-        const auto transcription_midi =
-            job.raw_flac.parent_path() / (job.raw_flac.stem().string() + ".transkun.mid");
+    if (transkun_available()) {
         try {
-            run_process({"ffmpeg", "-v", "error", "-y", "-i", final_flac.string(),
-                         "-map", "0:a:0", "-ar", "44100", "-ac", "2",
-                         "-c:a", "pcm_s16le", transcription_wav.string()});
-            run_process({"transkun", transcription_wav.string(), transcription_midi.string()},
-                        true, std::chrono::hours(1));
-            if (!std::filesystem::is_regular_file(transcription_midi) ||
-                std::filesystem::file_size(transcription_midi) == 0) {
-                throw std::runtime_error("Transkun did not create a MIDI file");
-            }
-            const auto midi_folder = album_folder / "midi";
-            std::filesystem::create_directories(midi_folder);
-            const auto final_midi = unique_path(midi_folder / (final_name + ".mid"));
-            move_file(transcription_midi, final_midi);
-            const auto cover = album_folder / "Cover.jpg";
-            if (std::filesystem::is_regular_file(cover) && executable_exists("fileicon")) {
-                const auto icon_result = run_process(
-                    {"fileicon", "set", midi_folder.string(), cover.string()}, false);
-                if (icon_result.status != 0) {
-                    logger_.warn("Could not apply the album cover to the MIDI folder icon");
-                }
-            }
-            logger_.info("MIDI transcription: " + final_midi.string());
-
-            const char* disable_score = std::getenv("MUSICCAT_DISABLE_MIDISCRIBE");
-            if (!disable_score) disable_score = std::getenv("MUSICCAT_DISABLE_MIDI2SCORE");
-            const bool score_enabled = !disable_score || std::string(disable_score) != "1";
-            const auto score_status = score_enabled && executable_exists("midiscribe")
-                ? run_process({"midiscribe", "--status"}, false, std::chrono::seconds(15))
-                : CommandResult{};
-            if (score_enabled && executable_exists("midiscribe") && score_status.status == 0) {
-                const auto transcription_score = job.raw_flac.parent_path() /
-                    (job.raw_flac.stem().string() + ".midiscribe.musicxml");
-                try {
-                    std::vector<std::string> score_args = {
-                        "midiscribe", final_midi.string(), transcription_score.string(),
-                        "--title", job.metadata.title,
-                        "--composer", job.metadata.composer,
-                        "--artist", job.metadata.artist
-                    };
-                    run_process(score_args, true, std::chrono::hours(2));
-                    if (!std::filesystem::is_regular_file(transcription_score) ||
-                        std::filesystem::file_size(transcription_score) == 0) {
-                        throw std::runtime_error("midiscribe did not create a MusicXML file");
-                    }
-                    const auto score_folder = album_folder / "score";
-                    std::filesystem::create_directories(score_folder);
-                    const auto final_score = unique_path(score_folder / (final_name + ".musicxml"));
-                    move_file(transcription_score, final_score);
-                    if (std::filesystem::is_regular_file(cover) && executable_exists("fileicon")) {
-                        const auto icon_result = run_process(
-                            {"fileicon", "set", score_folder.string(), cover.string()}, false);
-                        if (icon_result.status != 0) {
-                            logger_.warn("Could not apply the album cover to the score folder icon");
-                        }
-                    }
-                    logger_.info("Score transcription: " + final_score.string());
-                } catch (const std::exception& exception) {
-                    logger_.warn("Optional midiscribe conversion failed: " + std::string(exception.what()));
-                }
-                std::error_code score_error;
-                std::filesystem::remove(transcription_score, score_error);
+            const auto midi = transcribe_midi(job, final_flac, midi_folder, final_name, logger_);
+            if (midi) {
+                apply_folder_icon(midi_folder, album_folder / "Cover.jpg", logger_);
+                transcribe_score(job, *midi, album_folder, final_name, logger_);
             }
         } catch (const std::exception& exception) {
             logger_.warn("Optional Transkun transcription failed: " + std::string(exception.what()));
         }
-        std::error_code transcription_error;
-        std::filesystem::remove(transcription_wav, transcription_error);
-        std::filesystem::remove(transcription_midi, transcription_error);
     }
 
     std::error_code error;
@@ -1312,18 +1417,18 @@ void Processor::process(ProcessingJob job) {
     logger_.info("Saved: " + final_m4a.string());
     logger_.info("Lossless archive: " + final_flac.string());
     } catch (const std::exception& exception) {
-        if (std::filesystem::is_regular_file(job.raw_flac)) {
+        if (!midi_only && std::filesystem::is_regular_file(job.raw_flac)) {
             try {
-                quarantine("post-processing failed: " + std::string(exception.what()));
+                reject("post-processing failed: " + std::string(exception.what()));
             } catch (...) {
                 logger_.error("Post-processing failed and the raw capture could not be moved out of .mcat-work");
             }
         }
         throw;
     } catch (...) {
-        if (std::filesystem::is_regular_file(job.raw_flac)) {
+        if (!midi_only && std::filesystem::is_regular_file(job.raw_flac)) {
             try {
-                quarantine("unknown post-processing failure");
+                reject("unknown post-processing failure");
             } catch (...) {
                 logger_.error("Post-processing failed and the raw capture could not be moved out of .mcat-work");
             }
@@ -1453,6 +1558,7 @@ void print_help() {
 
     Recording:
       -r, --record              Monitor Apple Music and record clean tracks
+      -m, --midi-only           Keep Transkun MIDI and its folder cover for each complete track
           --record-once         Stop after one completed or rejected attempt
 
     Configuration:
@@ -1482,9 +1588,8 @@ void print_help() {
       Disable Apple Music AutoMix/Crossfade before recording; overlapping
       transitions cannot be separated into complete individual tracks.
       Press Ctrl-C to stop the recording service cleanly.
-      Short observation failures are tolerated. Incomplete, paused, stalled,
-      or seeked captures are isolated in Mcat Library/.Rejected rather than
-      mixed into the usable dataset.
+      Incomplete captures go to Mcat Library/.Rejected in archive mode.
+      MIDI-only mode discards the audio after each attempt and skips MusicXML.
 
 )";
 }
@@ -1498,6 +1603,7 @@ void print_help_zh() {
 
     录制:
       -r, --record              监听 Apple Music 并录制完整、连续的曲目
+      -m, --midi-only           逐曲用 Transkun 转录，只保存 MIDI 和 MIDI 文件夹封面
           --record-once         完成或隔离一次录音后自动退出
 
     配置:
@@ -1521,8 +1627,8 @@ void print_help_zh() {
     录制前必须关闭 Apple Music 的“歌曲过渡”（自动过渡/交叉渐入渐出），
     重叠播放的两首歌曲无法还原成完整、独立的单曲。
     每次只能指定一个命令。Ctrl-C 会安全结束服务。
-    短暂查询失败会容忍；暂停、卡顿、跳播或不完整录音会被隔离到
-    Mcat Library/.Rejected，不会混入可用数据集。
+    归档模式会将不完整录音移至 Mcat Library/.Rejected。
+    MIDI 模式跳过乐谱转录，每次尝试结束后清理音频。
 
 )";
 }
@@ -1535,6 +1641,7 @@ void print_help_ja() {
       mcat <command>
 
     -r, --record              Apple Music を監視して完全な曲を録音
+    -m, --midi-only           曲ごとに Transkun で MIDI に変換し、MIDI とフォルダのカバー画像を保存
     -o, --output <folder>     出力フォルダを設定
     -d, --device <name>       CoreAudio 録音デバイスを設定
     -s, --status              設定と再生状態を表示
@@ -1589,7 +1696,7 @@ void print_model_status() {
     std::cout << "Transkun (WAV -> MIDI): " << (transkun ? "available" : "not installed") << '\n';
     std::cout << "midiscribe (MIDI -> MusicXML): "
               << (midiscribe ? "available" : "not installed or model missing") << '\n';
-    std::cout << "Audio recording remains available when either optional stage is absent.\n";
+    std::cout << "Archive recording (-r) can run without either model. MIDI-only recording (-m) requires Transkun.\n";
 }
 
 void list_audio_devices() {
@@ -1601,6 +1708,9 @@ void list_audio_devices() {
 
 void preflight(const Config& config, Logger& logger, bool probe_device,
                bool require_music_access) {
+    if (config.mode == RecordingMode::midi_only && !transkun_available()) {
+        throw std::runtime_error("MIDI-only mode requires transkun on PATH. If MUSICCAT_DISABLE_TRANSKUN=1, unset it first.");
+    }
     for (const std::string tool : {"sox", "ffmpeg", "ffprobe"}) {
         if (!executable_exists(tool)) throw std::runtime_error("required tool is not executable: " + tool);
     }
@@ -1675,6 +1785,24 @@ void run_service(const Config& config, Logger& logger, bool stop_after_first_att
     logger.info("Output: " + config.output.string());
     logger.info("Device: " + config.device);
 
+    std::filesystem::path midi_workspace;
+    if (config.mode == RecordingMode::midi_only) {
+        const auto parent = config.output / ".mcat-work";
+        std::filesystem::create_directories(parent);
+        auto pattern = (parent / "midi-XXXXXX").string();
+        if (!mkdtemp(pattern.data())) throw std::system_error(errno, std::generic_category(), "create MIDI workspace");
+        midi_workspace = pattern;
+        logger.info("MIDI-only recording: keeping each MIDI and its folder cover.");
+    }
+    // A failed recorder or a full queue can leave files that never reach Processor.
+    const ScopeExit discard_workspace([&] {
+        if (!midi_workspace.empty()) {
+            std::error_code error;
+            std::filesystem::remove_all(midi_workspace, error);
+            if (error) logger.error("Could not remove " + midi_workspace.string() + ": " + error.message());
+        }
+    });
+
     std::stop_source service_stop;
     std::jthread signal_waiter([signals, &service_stop](std::stop_token thread_stop) {
         const pthread_t own_thread = pthread_self();
@@ -1700,12 +1828,17 @@ void run_service(const Config& config, Logger& logger, bool stop_after_first_att
     std::string waiting_for_restart_id;
     std::exception_ptr service_error;
 
+    unsigned long long capture_number = 0;
     const auto start_slot = [&]() {
-        Metadata standby;
-        standby.title = "standby";
         CaptureSlot slot;
         slot.recorder = std::make_unique<Recorder>(logger);
-        slot.path = make_work_path(config, standby);
+        if (midi_workspace.empty()) {
+            Metadata standby;
+            standby.title = "standby";
+            slot.path = make_work_path(config, standby);
+        } else {
+            slot.path = midi_workspace / (std::to_string(++capture_number) + ".flac");
+        }
         slot.started_at = std::chrono::steady_clock::now();
         slot.recorder->start(config.device, slot.path);
         return slot;

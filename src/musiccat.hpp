@@ -15,7 +15,7 @@
 
 namespace musiccat {
 
-inline constexpr const char* kVersion = "0.3.0";
+inline constexpr const char* kVersion = "0.4.0";
 
 struct Metadata {
     std::string id;
@@ -88,9 +88,12 @@ private:
     int pending_seek_direction_ = 0;
 };
 
+enum class RecordingMode { archive, midi_only };
+
 struct Config {
     std::filesystem::path output;
     std::string device;
+    RecordingMode mode = RecordingMode::archive; // Selected per invocation.
 };
 
 class Logger {

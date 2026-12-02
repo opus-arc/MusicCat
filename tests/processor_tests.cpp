@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <set>
 #include <string>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -36,6 +37,104 @@ std::string command_output(const std::string& command) {
     while (fgets(buffer.data(), static_cast<int>(buffer.size()), pipe)) output += buffer.data();
     require(pclose(pipe) == 0, "command producing test metadata succeeds");
     return output;
+}
+
+std::string read_file(const std::filesystem::path& file) {
+    std::ifstream input(file, std::ios::binary);
+    require(input.is_open(), "read " + file.string());
+    return {std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+}
+
+void test_midi_only(const std::filesystem::path& root, const std::filesystem::path& source,
+                    const std::filesystem::path& fake_bin, musiccat::Logger& logger) {
+    musiccat::Config config{root / "midi-output", "unused", musiccat::RecordingMode::midi_only};
+    const auto work = config.output / ".mcat-work";
+    std::filesystem::create_directories(work);
+    const auto art = root / "art.png";
+    require(std::system(("ffmpeg -v error -y -f lavfi -i color=blue:s=32x32 -frames:v 1 " +
+                         quote(art)).c_str()) == 0, "generate test artwork");
+
+    const auto make_job = [&](const std::string& stem, const std::string& album) {
+        musiccat::ProcessingJob job;
+        job.metadata.title = "Piano";
+        job.metadata.album = album;
+        job.metadata.duration_seconds = 2.0;
+        job.raw_flac = work / (stem + ".flac");
+        std::filesystem::copy_file(source, job.raw_flac);
+        std::ofstream(job.raw_flac.string() + ".sox.log") << "diagnostics\n";
+        job.artwork = work / (stem + ".artwork.png");
+        std::filesystem::copy_file(art, *job.artwork);
+        job.leading_trim_seconds = 1.0;
+        job.candidate_complete = true;
+        return job;
+    };
+
+    const auto library = config.output / "Mcat Library";
+    const auto existing = library / "Earlier album";
+    std::filesystem::create_directories(existing / "flac");
+    std::filesystem::create_directories(existing / "midi");
+    std::ofstream(existing / "Piano.m4a") << "older M4A";
+    std::ofstream(existing / "flac" / "Piano.flac") << "older FLAC";
+    std::ofstream(existing / "midi" / "Piano.mid") << "earlier take";
+    const auto score_calls = fake_bin / "midiscribe.calls";
+    require(std::filesystem::remove(score_calls), "archive mode invoked midiscribe");
+
+    musiccat::Processor processor(config, logger);
+    auto interrupted = make_job("interrupted", "Rejected");
+    interrupted.candidate_complete = false;
+    interrupted.disposition_reason = "playback interrupted";
+    processor.enqueue(std::move(interrupted));
+    auto too_short = make_job("short", "Rejected");
+    too_short.metadata.duration_seconds = 60.0;
+    processor.enqueue(std::move(too_short));
+    processor.enqueue(make_job("failed-model", "Failed conversion"));
+    processor.enqueue(make_job("truncated", "Incomplete MIDI"));
+    processor.enqueue(make_job("first", "New album"));
+    processor.enqueue(make_job("repeat", "New album"));
+    processor.finish();
+
+    const auto album = library / "New album";
+    std::set<std::filesystem::path> outputs;
+    for (const auto& entry : std::filesystem::recursive_directory_iterator(album)) {
+        outputs.insert(entry.path().lexically_relative(album));
+    }
+    require(outputs == std::set<std::filesystem::path>{
+                "midi", "midi/Piano.mid", "midi/Piano (1).mid", "midi/Cover.jpg"},
+            "keep both MIDI takes and the cover as the only album outputs");
+    const auto cover = album / "midi" / "Cover.jpg";
+    require(command_output("ffprobe -v error -show_entries stream=codec_name -of csv=p=0 " +
+                           quote(cover)) == "mjpeg\n", "save actual JPEG artwork in the MIDI folder");
+    require(read_file(fake_bin / "fileicon.calls").find(cover.string()) != std::string::npos,
+            "use the retained JPEG for the MIDI folder icon");
+    const auto input = read_file(fake_bin / "transkun.input");
+    require(input.find("codec_name=pcm_s16le") != std::string::npos &&
+            input.find("sample_rate=44100") != std::string::npos &&
+            input.find("channels=2") != std::string::npos &&
+            input.find("duration=2.050000") != std::string::npos,
+            "transcribe the duration-limited stereo WAV with position-alignment tail padding");
+    require(!std::filesystem::exists(library / ".Rejected") && !std::filesystem::exists(library / "Rejected") &&
+            !std::filesystem::exists(library / "Failed conversion") &&
+            !std::filesystem::exists(library / "Incomplete MIDI"),
+            "discard interrupted, QC-rejected and failed transcriptions before publishing");
+    require(std::filesystem::is_empty(work), "clean all per-track audio, recorder logs and artwork");
+
+    std::filesystem::copy_file(cover, existing / "Cover.jpg");
+    auto no_artwork = make_job("use-album-cover", "Earlier album");
+    std::filesystem::remove(*no_artwork.artwork);
+    no_artwork.artwork.reset();
+    musiccat::Processor next(config, logger);
+    next.enqueue(std::move(no_artwork));
+    next.finish();
+    require(read_file(existing / "midi" / "Cover.jpg") == read_file(existing / "Cover.jpg"),
+            "reuse an existing album cover if Apple Music supplies no artwork");
+    require(read_file(existing / "Piano.m4a") == "older M4A" &&
+            read_file(existing / "flac" / "Piano.flac") == "older FLAC",
+            "preserve audio from earlier archive runs");
+    require(read_file(existing / "midi" / "Piano.mid") == "earlier take" &&
+            std::filesystem::is_regular_file(existing / "midi" / "Piano (1).mid"),
+            "keep a pre-existing MIDI when a later recording has the same title");
+    require(!std::filesystem::exists(score_calls), "skip both midiscribe status and score conversion");
+    require(std::filesystem::is_empty(work), "clean work files after a capture without artwork");
 }
 
 } // namespace
@@ -148,18 +247,34 @@ int main() {
     std::filesystem::create_directories(fake_bin);
     const auto fake_transkun = fake_bin / "transkun";
     const auto fake_midiscribe = fake_bin / "midiscribe";
+    const auto fake_fileicon = fake_bin / "fileicon";
     {
         std::ofstream script(fake_transkun);
-        script << "#!/bin/sh\nprintf 'MThd\\000\\000\\000\\006' > \"$2\"\n";
+        script << "#!/bin/sh\n"
+                  "case \"$1\" in\n"
+                  "  *failed-model.transkun.wav) printf partial > \"$2\"; exit 1;;\n"
+                  "  *truncated.transkun.wav) printf 'MThd\\000\\000\\000\\006\\000\\000\\000\\001\\000\\140"
+                  "MTrk\\000\\000\\000\\004\\000' > \"$2\"; exit 0;;\n"
+                  "esac\n"
+                  "ffprobe -v error -show_entries stream=codec_name,sample_rate,channels:format=duration "
+                  "-of default=nw=1 \"$1\" > \"$0.input\" || exit 1\n"
+                  "printf 'MThd\\000\\000\\000\\006\\000\\000\\000\\001\\000\\140"
+                  "MTrk\\000\\000\\000\\004\\000\\377\\057\\000' > \"$2\"\n";
     }
     {
         std::ofstream script(fake_midiscribe);
         script << "#!/bin/sh\n"
+                  "echo \"$1\" >> \"$0.calls\"\n"
                   "if [ \"$1\" = --status ]; then exit 0; fi\n"
                   "printf '<score-partwise version=\"4.0\"></score-partwise>' > \"$2\"\n";
     }
+    {
+        std::ofstream script(fake_fileicon);
+        script << "#!/bin/sh\nprintf '%s\\n' \"$@\" >> \"$0.calls\"\n";
+    }
     chmod(fake_transkun.c_str(), 0755);
     chmod(fake_midiscribe.c_str(), 0755);
+    chmod(fake_fileicon.c_str(), 0755);
     const std::string old_path = std::getenv("PATH") ? std::getenv("PATH") : "";
     const std::string test_path = fake_bin.string() + ":" + old_path;
     setenv("PATH", test_path.c_str(), 1);
@@ -184,6 +299,7 @@ int main() {
             "publish optional Transkun MIDI only after a successful conversion");
     require(std::filesystem::is_regular_file(album / "score" / "Optional Model Track.musicxml"),
             "publish optional midiscribe MusicXML only after a successful conversion");
+    test_midi_only(root, source, fake_bin, logger);
     setenv("PATH", old_path.c_str(), 1);
     setenv("MUSICCAT_DISABLE_TRANSKUN", "1", 1);
 

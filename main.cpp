@@ -10,7 +10,7 @@
 namespace {
 
 enum class Action {
-    none, help, help_zh, help_ja, version, record, record_once, output, device,
+    none, help, help_zh, help_ja, version, record, midi_only, record_once, output, device,
     status, models, list_devices, test, log
 };
 
@@ -46,6 +46,7 @@ int cli_entry(int argc, char* argv[]) {
             {"help", no_argument, nullptr, 'h'},
             {"version", no_argument, nullptr, 'v'},
             {"record", no_argument, nullptr, 'r'},
+            {"midi-only", no_argument, nullptr, 'm'},
             {"record-once", no_argument, nullptr, record_once},
             {"output", required_argument, nullptr, 'o'},
             {"device", required_argument, nullptr, 'd'},
@@ -61,12 +62,13 @@ int cli_entry(int argc, char* argv[]) {
 
         opterr = 0;
         int option = 0;
-        while ((option = getopt_long(argc, argv, "hvro:d:stl", long_options, nullptr)) != -1) {
+        while ((option = getopt_long(argc, argv, "hvrmo:d:stl", long_options, nullptr)) != -1) {
             bool selected = false;
             switch (option) {
                 case 'h': selected = select_action(options, Action::help); break;
                 case 'v': selected = select_action(options, Action::version); break;
                 case 'r': selected = select_action(options, Action::record); break;
+                case 'm': selected = select_action(options, Action::midi_only); break;
                 case record_once: selected = select_action(options, Action::record_once); break;
                 case 'o': selected = select_action(options, Action::output, optarg); break;
                 case 'd': selected = select_action(options, Action::device, optarg); break;
@@ -116,6 +118,9 @@ int cli_entry(int argc, char* argv[]) {
     musiccat::Config config = musiccat::load_config();
     musiccat::Logger logger(musiccat::log_path());
     switch (options.action) {
+        case Action::midi_only:
+            config.mode = musiccat::RecordingMode::midi_only;
+            [[fallthrough]];
         case Action::record:
             musiccat::run_service(config, logger, false);
             break;
