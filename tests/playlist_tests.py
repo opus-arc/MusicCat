@@ -1,7 +1,9 @@
 """Fault and recovery checks for the managed playlist coordinator."""
 
 import json
+import os
 from pathlib import Path
+import plistlib
 import struct
 import sys
 import tempfile
@@ -17,6 +19,7 @@ class FakeMusic:
         self.root = root
         self.paths = {}
         self.buffers = {}
+        self.created = []
         self.removed = []
         self.max_owned = 0
         self.block_cleanup = False
@@ -29,7 +32,10 @@ class FakeMusic:
             return self.player_state
         if action == "create":
             self.buffers[key] = []
+            self.created.append(key)
             return key[:16]
+        if action == "members":
+            return self.buffers.get(key, [])
         if action == "fill":
             self.buffers[key] = args["ids"]
             return args["ids"]
@@ -53,6 +59,7 @@ class FakeMusic:
             if self.block_cleanup:
                 raise RuntimeError("cleanup unavailable")
             assert ident in self.buffers[key] and ident != "local"
+            assert str(self.paths[ident]) == args["path"]
             self.paths.pop(ident).unlink()
             self.removed.append(ident)
         elif action == "stop":
@@ -90,8 +97,11 @@ class PlaylistTests(unittest.TestCase):
         self.music = FakeMusic(self.root)
         self.ledger = CaptureLedger()
         self.no_sleep = patch.object(p.time, "sleep")
-        self.no_sleep.start()
+        self.sleep = self.no_sleep.start()
         self.addCleanup(self.no_sleep.stop)
+        lock_probe = patch.object(p, "music_session_locked", return_value=False)
+        self.screen_locked = lock_probe.start()
+        self.addCleanup(lock_probe.stop)
 
     def controller(self, ids, size=2):
         return p.Playlist(
@@ -131,6 +141,7 @@ class PlaylistTests(unittest.TestCase):
         self.controller(["a", "b"], 1).run()
         self.assertEqual(self.ledger.calls, ["a", "b"])
         self.assertEqual(self.music.removed, ["a", "b"])
+        self.assertEqual(len(self.music.created), 2)
 
     def test_permanent_failure_stays_pending_and_keeps_its_download(self):
         self.ledger.fail["a"] = 3
@@ -160,6 +171,47 @@ class PlaylistTests(unittest.TestCase):
             self.controller(["a"]).run()
         self.assertFalse(self.music.buffers)
         self.assertFalse(self.music.paths)
+
+    def test_interrupt_locked_cleanup_then_resume(self):
+        controller = self.controller(["a", "b"], 1)
+        self.screen_locked.return_value = True
+
+        def interrupt_wait(seconds):
+            if seconds == 3:
+                raise KeyboardInterrupt()
+
+        self.sleep.side_effect = interrupt_wait
+        with self.assertRaises(KeyboardInterrupt):
+            controller.run()
+        journal = json.loads(controller.path.read_bytes())
+        self.assertEqual(journal["failures"]["a"]["stage"], "waitingForUnlock")
+        self.assertEqual(journal["pending"], ["a", "b"])
+        self.assertEqual(set(self.music.paths), {"a"})
+        self.assertFalse(self.music.removed)
+        self.assertEqual(self.ledger.calls, ["a"])
+
+        self.screen_locked.return_value = False
+        self.sleep.side_effect = None
+        self.controller(["a", "b"], 1).run()
+        self.assertEqual(self.ledger.calls, ["a", "b"])
+        self.assertEqual(self.music.removed, ["a", "b"])
+
+    def test_unlock_rechecks_recordings_before_cleanup(self):
+        controller = self.controller(["a", "b"], 1)
+        self.screen_locked.return_value = True
+
+        def unlock(seconds):
+            if seconds == 3:
+                self.assertEqual(set(self.music.paths), {"a"})
+                self.assertFalse(self.music.removed)
+                self.ledger.done.remove("a")
+                self.screen_locked.return_value = False
+
+        self.sleep.side_effect = unlock
+        controller.run()
+        self.assertEqual(self.ledger.calls, ["a", "a", "b"])
+        self.assertEqual(self.music.removed, ["a", "b"])
+        self.assertEqual(controller.j["failures"], {})
 
     def test_album_repair_and_same_size_corruption(self):
         album = self.root / "Mcat Library" / "Album"
@@ -231,6 +283,25 @@ class PlaylistTests(unittest.TestCase):
         descriptor.unlink()
         t["seconds"] = 30
         self.assertIsNone(p.download_signature(t))
+
+
+class SessionTests(unittest.TestCase):
+    def test_detects_lock_only_for_own_active_session(self):
+        session = {
+            "kCGSSessionUserIDKey": os.getuid(),
+            "kCGSSessionOnConsoleKey": True,
+            "CGSSessionScreenIsLocked": True,
+        }
+        for change, expected in (
+            ({}, True),
+            ({"kCGSSessionUserIDKey": os.getuid() + 1}, False),
+            ({"kCGSSessionOnConsoleKey": False}, False),
+            ({"CGSSessionScreenIsLocked": False}, False),
+        ):
+            with self.subTest(change=change):
+                record = {"IOConsoleUsers": [dict(session, **change)]}
+                with patch.object(p.subprocess, "check_output", return_value=plistlib.dumps(record)):
+                    self.assertEqual(p.music_session_locked(), expected)
 
 
 if __name__ == "__main__":

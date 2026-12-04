@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import plistlib
 import select
 import shutil
 import signal
@@ -373,6 +374,27 @@ class Music:
         return value
 
 
+def music_session_locked():
+    try:
+        registry = subprocess.check_output(
+            ["/usr/sbin/ioreg", "-a", "-n", "Root", "-d", "1", "-k", "IOConsoleUsers"],
+            stderr=subprocess.DEVNULL,
+            timeout=3,
+        )
+        root = plistlib.loads(registry)
+        entries = root if isinstance(root, list) else [root]
+        return any(
+            session.get("kCGSSessionUserIDKey") == os.getuid()
+            and session.get("kCGSSessionOnConsoleKey")
+            and session.get("CGSSessionScreenIsLocked") is True
+            for entry in entries
+            for session in entry.get("IOConsoleUsers", [])
+        )
+    except (OSError, subprocess.SubprocessError, ValueError, plistlib.InvalidFileException):
+        # The native action still checks the Music window and selected track.
+        return False
+
+
 def requirements(mode):
     if mode == "m":
         return {"midi"}
@@ -472,12 +494,34 @@ class Playlist:
         owned = self.j["owned"].get(ident)
         if owned is None:
             return
-        status = self.music("status", id=ident, **active)
         original = owned.get("path")
-        if status["kind"] not in ("sharedTrack", "URLTrack", "urlTrack") or status["path"]:
+        while True:
+            status = self.music("status", id=ident, **active)
+            if status["kind"] in ("sharedTrack", "URLTrack", "urlTrack") and not status["path"]:
+                break
             if not original or not status["path"] or status["path"] != original:
                 raise RuntimeError(f"download identity changed for {ident}; cleanup saved for inspection")
-            self.music("evict", **active, id=ident)
+            if music_session_locked():
+                reason = "Mac locked. Waiting to remove this download after unlock."
+                self.j["failures"][ident] = {"stage": "waitingForUnlock", "reason": reason}
+                self.save()
+                print(f"{ident}: {reason} Ctrl-C saves progress.", flush=True)
+                while music_session_locked():
+                    time.sleep(3)
+                continue  # The download or the user's recordings may have changed while we waited.
+            if not self.library.verify(ident):
+                self.failed(ident, "recording changed before download removal")
+                self.save()
+                return
+            if self.music("state") == "playing":
+                raise RuntimeError("Pause or stop Music before resuming download cleanup")
+            try:
+                self.music("evict", **active, id=ident, path=original)
+            except (RuntimeError, subprocess.SubprocessError):
+                if music_session_locked():
+                    continue
+                raise
+            break
         for _ in range(20):
             status = self.music("status", id=ident, **active)
             if (
@@ -487,6 +531,7 @@ class Playlist:
             ):
                 print(f"Removed verified download: {ident}", flush=True)
                 del self.j["owned"][ident]
+                self.j["failures"].pop(ident, None)
                 self.save()
                 return
             time.sleep(0.5)
@@ -590,6 +635,10 @@ class Playlist:
             elif ident not in self.last_error:
                 self.failed(ident, "required recording artifacts missing or damaged")
         self.save()
+        self.finish_cleanup(verified, active)
+        self.dispose_list()
+
+    def finish_cleanup(self, verified, active):
         for ident in verified:
             try:
                 self.evict(ident, active)
@@ -597,10 +646,18 @@ class Playlist:
                 self.j["failures"][ident] = {"stage": "removeDownload", "reason": str(error)}
                 self.save()
                 raise
-        self.dispose_list()
 
     def run(self):
-        self.dispose_list()  # Recover an interrupted buffer by token, never by a source playlist name.
+        active = self.j["active"]
+        if active:
+            cleanup = [
+                ident for ident, failure in self.j["failures"].items()
+                if ident in self.j["owned"] and failure.get("stage") in ("removeDownload", "waitingForUnlock")
+            ]
+            if cleanup:
+                members = self.music("members", **active)
+                self.finish_cleanup([i for i in cleanup if i in members and self.library.verify(i)], active)
+            self.dispose_list()
         waiting = list(dict.fromkeys(self.j["pending"] + self.ids + list(self.j["owned"])))
         pending = deque(
             i

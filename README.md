@@ -52,10 +52,12 @@ Only downloads acquired for this run or a resumed run are eligible for removal.
 MusicCat selects the exact track in its temporary playlist, uses Music's
 **Remove Download** command, and checks both the cloud track state and the
 original path. Pre-existing downloads and imported originals are preserved.
-Use an unlocked Mac for download removal, and grant the launching application
-Automation access to Music and System Events and Accessibility access. The
-English, Chinese and Japanese Music menu labels are recognized. A pending
-cleanup stops the next download batch.
+If the Mac is locked at cleanup time, mcat saves its place and waits before
+fetching the next batch. Unlocking lets it recheck the recordings and the
+download path, then continue automatically. Ctrl-C saves progress for a later
+run. The launching application needs Automation access to Music and System
+Events and Accessibility access. English, Chinese and Japanese Music menu
+labels are recognized.
 
 Playlist mode uses Python 3.9 or later on `PATH` and its standard library.
 The progress journal is under `<output>/.mcat-queues/`. Run the same command

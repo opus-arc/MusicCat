@@ -116,13 +116,16 @@ function run(argv) {
     function removeDownload() {
         const buffer = owned(false), track = byID(buffer.tracks, args.id);
         if (track.class() === "sharedTrack") return "remote";
+        if (!args.path || track.location().toString() !== args.path)
+            throw Error("download path changed before removal");
         const se = Application("System Events"), app = se.applicationProcesses.byName("Music");
         music.activate();
         music.reveal(track);
         for (let i = 0; i < 15 && (!app.frontmost() || !app.windows.length); ++i) delay(0.1);
-        const ids = music.selection().map(t => t.persistentID());
         if (!app.frontmost() || !app.windows.length) throw Error("unlock the Mac and show Music to remove downloads");
-        if (ids.length !== 1 || ids[0] !== args.id || music.browserWindows[0].view.persistentID() !== args.pid)
+        const selection = music.selection();
+        if (selection.length !== 1 || selection[0].persistentID() !== args.id ||
+            selection[0].location().toString() !== args.path || music.browserWindows[0].view.persistentID() !== args.pid)
             throw Error("Music did not select exactly the requested buffer track");
         const songNames = ["Song", "歌曲", "曲"];
         const removeNames = ["Remove Download", "移除下载", "移除下載項目", "移除下載", "ダウンロードを削除"];
@@ -166,6 +169,10 @@ function run(argv) {
             const p = music.make({new: "userPlaylist", withProperties: {
                 name: "MusicCat Buffer " + args.token, description: "MusicCat " + args.token}});
             result = p.persistentID(); break;
+        }
+        case "members": {
+            const p = owned(true);
+            result = p ? p.tracks.persistentID() : []; break;
         }
         case "fill": {
             const p = owned(false);
