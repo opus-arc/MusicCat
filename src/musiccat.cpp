@@ -1,4 +1,7 @@
 #include "musiccat.hpp"
+#include "album.hpp"
+#include "scripts.hpp"
+#include <mach-o/dyld.h>
 
 #include <algorithm>
 #include <array>
@@ -712,7 +715,7 @@ Decision CaptureStateMachine::observe(const Snapshot& snapshot) {
         if (!snapshot.music_running || snapshot.state != PlayerState::playing) return {};
         const auto& metadata = snapshot.metadata;
         if (metadata.title.empty() || metadata.artist.empty() || metadata.album.empty() ||
-            metadata.duration_seconds <= 5.0 ||
+            metadata.duration_seconds <= policy_.minimum_track_seconds ||
             snapshot.position_seconds < 0.0) {
             return {};
         }
@@ -902,7 +905,7 @@ Metadata AppleMusicClient::enrich_metadata(const Metadata& base) const {
 }
 
 std::optional<std::filesystem::path> AppleMusicClient::export_artwork(
-    const Metadata& expected, const std::filesystem::path& destination_base,
+    Metadata& expected, const std::filesystem::path& destination_base,
     std::string* error_message) const {
     std::error_code error;
     std::string last_error = "unknown artwork export error";
@@ -937,11 +940,26 @@ std::optional<std::filesystem::path> AppleMusicClient::export_artwork(
             if (attempt < 4) std::this_thread::sleep_for(std::chrono::milliseconds(500));
         }
     }
-    {
-        std::filesystem::remove(destination_base, error);
-        if (error_message) *error_message = last_error;
-        return std::nullopt;
+    if (expected.source_path.empty() || std::filesystem::is_directory(expected.source_path, error)) {
+        try {
+            const auto result = run_process({"/usr/bin/osascript", "-l", "JavaScript", "-e", kMusicAutomation,
+                "catalogArtwork", metadata_query(expected), destination_base.string()}, true, std::chrono::seconds(20));
+            if (std::filesystem::is_regular_file(destination_base) && std::filesystem::file_size(destination_base) > 0) {
+                const auto mime = trim(run_process({"/usr/bin/file", "-b", "--mime-type", destination_base.string()}).output);
+                if (mime == "image/jpeg" || mime == "image/png") {
+                    const auto dest = destination_base.string() + (mime == "image/jpeg" ? ".jpg" : ".png");
+                    move_file(destination_base, dest);
+                    expected.catalog_details_json = result.output;
+                    return dest;
+                }
+            }
+        } catch (const std::exception& failure) {
+            last_error = failure.what();
+        }
     }
+    std::filesystem::remove(destination_base, error);
+    if (error_message) *error_message = last_error;
+    return std::nullopt;
 }
 
 Recorder::Recorder(Logger& logger) : logger_(logger) {}
@@ -1207,12 +1225,12 @@ void keep_midi_cover(const ProcessingJob& job, const std::filesystem::path& midi
     }
 }
 
-void transcribe_score(const ProcessingJob& job, const std::filesystem::path& midi,
+std::optional<std::filesystem::path> transcribe_score(const ProcessingJob& job, const std::filesystem::path& midi,
                       const std::filesystem::path& album, const std::string& name, Logger& logger) {
     const char* disabled = std::getenv("MUSICCAT_DISABLE_MIDISCRIBE");
     if (!disabled) disabled = std::getenv("MUSICCAT_DISABLE_MIDI2SCORE");
-    if ((disabled && std::string_view(disabled) == "1") || !executable_exists("midiscribe")) return;
-    if (run_process({"midiscribe", "--status"}, false, std::chrono::seconds(15)).status != 0) return;
+    if ((disabled && std::string_view(disabled) == "1") || !executable_exists("midiscribe")) return std::nullopt;
+    if (run_process({"midiscribe", "--status"}, false, std::chrono::seconds(15)).status != 0) return std::nullopt;
 
     auto score = job.raw_flac;
     score.replace_extension(".midiscribe.musicxml");
@@ -1230,8 +1248,10 @@ void transcribe_score(const ProcessingJob& job, const std::filesystem::path& mid
         move_file(score, destination);
         apply_folder_icon(folder, album / "Cover.jpg", logger);
         logger.info("Score transcription: " + destination.string());
+        return destination;
     } catch (const std::exception& exception) {
         logger.warn("Optional midiscribe conversion failed: " + std::string(exception.what()));
+        return std::nullopt;
     }
 }
 
@@ -1335,8 +1355,12 @@ void Processor::process(ProcessingJob job) {
     const std::string requested_name = sanitize_component(job.metadata.title);
     const auto midi_folder = album_folder / "midi";
     if (midi_only) {
-        if (transcribe_midi(job, job.raw_flac, midi_folder, requested_name, logger_, leading_trim, target_duration)) {
+        if (auto midi = transcribe_midi(job, job.raw_flac, midi_folder, requested_name, logger_, leading_trim, target_duration)) {
             keep_midi_cover(job, midi_folder, logger_);
+            Artifacts artifacts{{"midi", *midi}};
+            const auto cover = midi_folder / "Cover.jpg";
+            if (std::filesystem::is_regular_file(cover)) artifacts["cover"] = cover;
+            save_album(config_, album_folder, job.metadata, artifacts, job.artwork.has_value() || artifacts.contains("cover"));
         }
         return;
     }
@@ -1398,18 +1422,22 @@ void Processor::process(ProcessingJob job) {
         }
     }
 
+    Artifacts artifacts{{"m4a", final_m4a}, {"flac", final_flac}};
+    if (std::filesystem::is_regular_file(album_folder / "Cover.jpg")) artifacts["cover"] = album_folder / "Cover.jpg";
     if (transkun_available()) {
         try {
             const auto midi = transcribe_midi(job, final_flac, midi_folder, final_name, logger_);
             if (midi) {
+                artifacts["midi"] = *midi;
                 apply_folder_icon(midi_folder, album_folder / "Cover.jpg", logger_);
-                transcribe_score(job, *midi, album_folder, final_name, logger_);
+                if (auto score = transcribe_score(job, *midi, album_folder, final_name, logger_)) artifacts["score"] = *score;
             }
         } catch (const std::exception& exception) {
             logger_.warn("Optional Transkun transcription failed: " + std::string(exception.what()));
         }
     }
 
+    save_album(config_, album_folder, job.metadata, artifacts, has_artwork || artifacts.contains("cover"));
     std::error_code error;
     std::filesystem::remove(job.raw_flac, error);
     std::filesystem::remove(job.raw_flac.string() + ".sox.log", error);
@@ -1559,6 +1587,8 @@ void print_help() {
     Recording:
       -r, --record              Monitor Apple Music and record clean tracks
       -m, --midi-only           Keep Transkun MIDI and its folder cover for each complete track
+          --playlist <name>     Process an existing Music playlist with -r or -m
+          --batch-size <n>      Tracks per download buffer (default 3)
           --record-once         Stop after one completed or rejected attempt
 
     Configuration:
@@ -1604,6 +1634,8 @@ void print_help_zh() {
     录制:
       -r, --record              监听 Apple Music 并录制完整、连续的曲目
       -m, --midi-only           逐曲用 Transkun 转录，只保存 MIDI 和 MIDI 文件夹封面
+          --playlist <歌单名>   配合 -r 或 -m，分批下载、播放、核对并释放本轮下载
+          --batch-size <数量>   每批曲数，默认 3
           --record-once         完成或隔离一次录音后自动退出
 
     配置:
@@ -1642,6 +1674,8 @@ void print_help_ja() {
 
     -r, --record              Apple Music を監視して完全な曲を録音
     -m, --midi-only           曲ごとに Transkun で MIDI に変換し、MIDI とフォルダのカバー画像を保存
+        --playlist <名前>     指定したプレイリストを -r または -m で順番に録音
+        --batch-size <曲数>   一度にダウンロードする曲数（既定値 3）
     -o, --output <folder>     出力フォルダを設定
     -d, --device <name>       CoreAudio 録音デバイスを設定
     -s, --status              設定と再生状態を表示
@@ -1721,13 +1755,12 @@ void preflight(const Config& config, Logger& logger, bool probe_device,
             "first. Then run mcat --list-devices and mcat --test");
     }
     std::filesystem::create_directories(config.output);
-    const auto probe = config.output / ".mcat-write-test";
-    {
-        std::ofstream output(probe);
-        if (!output) throw std::runtime_error("output directory is not writable: " + config.output.string());
-        output << "ok";
-    }
-    std::filesystem::remove(probe);
+    auto probe = (config.output / ".mcat-write-XXXXXX").string();
+    const int fd = mkstemp(probe.data());
+    if (fd < 0) throw std::system_error(errno, std::generic_category(), "probe output " + config.output.string());
+    const ScopeExit remove_probe([&] { unlink(probe.c_str()); });
+    const bool wrote = write(fd, "ok", 2) == 2;
+    if (close(fd) != 0 || !wrote) throw std::runtime_error("output is not writable: " + config.output.string());
 
     if (apple_music_transitions_enabled()) {
         throw std::runtime_error(
@@ -1766,7 +1799,26 @@ void run_diagnostics(const Config& config, Logger& logger) {
     logger.info("Diagnostics passed: dependencies, output directory, Apple Music access, and capture device are usable.");
 }
 
-void run_service(const Config& config, Logger& logger, bool stop_after_first_attempt) {
+void run_playlist(const Config& config, Logger& logger, const std::string& name, int batch_size) {
+    preflight(config, logger, false, true);
+    uint32_t size = 0;
+    _NSGetExecutablePath(nullptr, &size);
+    std::vector<char> executable(size);
+    if (_NSGetExecutablePath(executable.data(), &size) != 0) throw std::runtime_error("cannot locate mcat executable");
+    std::vector<std::string> args{"python3", "-c", kPlaylistController, std::filesystem::canonical(executable.data()).string(),
+        std::filesystem::absolute(config.output).string(), config.device,
+        config.mode == RecordingMode::midi_only ? "m" : "r", name, std::to_string(batch_size), kMusicAutomation};
+    std::vector<char*> argv;
+    for (auto& arg : args) argv.push_back(arg.data());
+    argv.push_back(nullptr);
+    execvp(argv[0], argv.data());
+    throw std::system_error(errno, std::generic_category(), "playlist mode requires python3");
+}
+
+void run_service(const Config& config, Logger& logger, bool stop_after_first_attempt,
+                 const std::string& expected_id, int ready_fd, const std::string& downloaded_path) {
+    const pid_t controller_pid = expected_id.empty() ? 0 : getppid();
+    if (controller_pid == 1) throw std::runtime_error("playlist controller exited");
     ::signal(SIGINT, SIG_DFL);
     ::signal(SIGTERM, SIG_DFL);
     ::signal(SIGUSR1, SIG_DFL);
@@ -1812,7 +1864,9 @@ void run_service(const Config& config, Logger& logger, bool stop_after_first_att
     });
 
     AppleMusicClient music;
-    CaptureStateMachine state;
+    Policy policy;
+    if (!expected_id.empty()) policy.minimum_track_seconds = 0.0;
+    CaptureStateMachine state(policy);
     Processor processor(config, logger);
 
     struct CaptureSlot {
@@ -1856,6 +1910,7 @@ void run_service(const Config& config, Logger& logger, bool stop_after_first_att
         if (!decision.metadata) throw std::runtime_error("track-start decision has no metadata");
         ProcessingJob job;
         job.metadata = *decision.metadata;
+        if (!downloaded_path.empty() && job.metadata.id == expected_id) job.metadata.source_path = downloaded_path;
         job.raw_flac = slot.path;
         if (snapshot.state == PlayerState::playing &&
             snapshot.metadata.id == job.metadata.id && snapshot.position_seconds >= 0.0 &&
@@ -1876,6 +1931,12 @@ void run_service(const Config& config, Logger& logger, bool stop_after_first_att
                 result.metadata = background_music.enrich_metadata(base_metadata);
                 result.artwork = background_music.export_artwork(
                     result.metadata, artwork_path, &result.artwork_error);
+                try {
+                    result.metadata.album_details_json = run_process({"/usr/bin/osascript", "-l", "JavaScript",
+                        "-e", kMusicAutomation, "metadata", metadata_query(result.metadata)}, true, std::chrono::seconds(20)).output;
+                } catch (const std::exception&) {
+                    // The live track tags are still available if the album has left the library.
+                }
                 return result;
             });
         return job;
@@ -1884,7 +1945,11 @@ void run_service(const Config& config, Logger& logger, bool stop_after_first_att
     try {
         capture = start_slot();
         logger.info("Capture device armed; waiting for a track beginning.");
+        if (ready_fd >= 0) {
+            if (write(ready_fd, "R", 1) != 1) throw std::runtime_error("playlist controller disconnected before playback");
+        }
         while (!service_stop.stop_requested()) {
+            if (controller_pid && getppid() != controller_pid) break;
             processor.rethrow_if_failed();
             if (!capture || !capture->recorder->running()) {
                 throw std::runtime_error("SoX exited unexpectedly while capture was armed");
@@ -1893,6 +1958,10 @@ void run_service(const Config& config, Logger& logger, bool stop_after_first_att
                 throw std::runtime_error("SoX exited unexpectedly while the transition reserve was armed");
             }
             const Snapshot snapshot = music.snapshot();
+            if (!expected_id.empty() && !active_job && snapshot.metadata.id != expected_id) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(150));
+                continue;
+            }
             if (active_job && capture &&
                 snapshot.query_ok && snapshot.state == PlayerState::playing &&
                 snapshot.metadata.id == active_job->metadata.id && snapshot.position_seconds >= 0.1) {
@@ -1935,9 +2004,9 @@ void run_service(const Config& config, Logger& logger, bool stop_after_first_att
                 waiting_for_restart_id.clear();
                 active_job = prepare_job(decision, *capture, snapshot);
                 logger.info("Capturing: " + decision.metadata->title + " — " + decision.metadata->artist);
-                reserve = start_slot();
+                if (expected_id.empty()) reserve = start_slot();
             } else if ((decision.kind == DecisionKind::complete || decision.kind == DecisionKind::reject) && active_job) {
-                if (!capture || !reserve) {
+                if (!capture || (!reserve && expected_id.empty())) {
                     throw std::runtime_error("transition reserve is unavailable at the track boundary");
                 }
 
@@ -1991,6 +2060,11 @@ void run_service(const Config& config, Logger& logger, bool stop_after_first_att
                 reserve.reset();
 
                 if (stop_after_first_attempt) {
+                    if (ready_fd >= 0) {
+                        if (write(ready_fd, "D", 1) != 1) throw std::runtime_error("playlist controller disconnected");
+                        close(ready_fd);
+                        ready_fd = -1;
+                    }
                     service_stop.request_stop();
                 } else if (following_job && following_metadata) {
                     waiting_for_restart_id.clear();
@@ -2001,13 +2075,14 @@ void run_service(const Config& config, Logger& logger, bool stop_after_first_att
                 }
             }
 
-            std::this_thread::sleep_for(std::chrono::milliseconds(350));
+            std::this_thread::sleep_for(std::chrono::milliseconds(expected_id.empty() ? 350 : 150));
         }
     } catch (...) {
         service_error = std::current_exception();
     }
 
     service_stop.request_stop();
+    if (ready_fd >= 0) close(ready_fd);
     signal_waiter.request_stop();
     signal_waiter.join();
 

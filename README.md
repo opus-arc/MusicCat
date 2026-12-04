@@ -10,6 +10,60 @@ The 0.2 series was a ground-up rewrite. The logo and the original **Mcat Library
 format remain; the old multi-listener recording logic has been replaced by one
 deterministic state machine.
 
+## Recording a Music playlist in 0.5
+
+Pass the exact name of an existing playlist in the Mac Music app.
+
+    mcat -m --playlist "Piano practice" --batch-size 1
+    mcat -r --playlist "Piano practice"
+
+The short form `mcat -m "Piano practice"` also works. The default batch size is
+three tracks. A size of one releases each new download before fetching the next
+track. Start with Music stopped or paused. With no playlist argument, both
+commands listen to playback as usual.
+
+MusicCat freezes the order returned by Music and creates a temporary playlist
+for each batch. It checks the downloaded assets on disk, arms CoreAudio, then
+plays each identified track once. The next track starts after processing
+finishes. Repeated occurrences of a persistent track ID share one verified
+recording. Distinct playlists with the same name must be given unique names.
+
+Each album has an `album.json` in both recording modes, including ordinary
+listening sessions. It contains the available album and track tags, per-disc
+and track numbers, classical work and movement information, the matching
+tracks visible in the Music library and the files published for each take.
+Entries use the Music persistent ID. Each published file has a relative path,
+size and SHA-256. A second copy under `<output>/.mcat-index/` allows a missing
+or damaged album sidecar to be rebuilt. For an offline subscription with an
+unreadable Music cover, mcat can recover the artwork from Apple's public catalog
+by matching the package asset ID, album, title, track and disc numbers, and
+duration. It tries the Mac region, US and Japan storefronts. Set
+`MUSICCAT_STOREFRONT` to another two-letter country code when needed.
+
+After each batch, MIDI mode checks the MIDI and available cover. Archive mode
+checks FLAC, M4A, available artwork and the transcription stages enabled on this
+Mac. MusicCat verifies checksums and file formats. It can recover renamed or
+misfiled outputs with matching bytes from elsewhere in Mcat Library. It keeps
+conflicting files and publishes a recovered copy. When a recording cannot be
+recovered, its ID and failure reason are recorded and it goes to the retry
+queue. Legacy recordings without a verifiable ID and checksum are preserved.
+
+Only downloads acquired for this run or a resumed run are eligible for removal.
+MusicCat selects the exact track in its temporary playlist, uses Music's
+**Remove Download** command, and checks both the cloud track state and the
+original path. Pre-existing downloads and imported originals are preserved.
+Use an unlocked Mac for download removal, and grant the launching application
+Automation access to Music and System Events and Accessibility access. The
+English, Chinese and Japanese Music menu labels are recognized. A pending
+cleanup stops the next download batch.
+
+Playlist mode uses Python 3.9 or later on `PATH` and its standard library.
+The progress journal is under `<output>/.mcat-queues/`. Run the same command
+to resume after interruption or a cleanup failure. A failed download retains
+its slot until recording succeeds. When all slots are occupied, held tracks
+are retried before starting more downloads. After three unsuccessful attempts
+in a run, remaining IDs stay in the journal and mcat exits with an error.
+
 ## MIDI-only recording in 0.4
 
 Run `mcat -m` (or `mcat --midi-only`), then play tracks from the beginning.

@@ -99,8 +99,8 @@ void test_midi_only(const std::filesystem::path& root, const std::filesystem::pa
         outputs.insert(entry.path().lexically_relative(album));
     }
     require(outputs == std::set<std::filesystem::path>{
-                "midi", "midi/Piano.mid", "midi/Piano (1).mid", "midi/Cover.jpg"},
-            "keep both MIDI takes and the cover as the only album outputs");
+                "album.json", "midi", "midi/Piano.mid", "midi/Piano (1).mid", "midi/Cover.jpg"},
+            "keep both MIDI takes, the cover and the album metadata");
     const auto cover = album / "midi" / "Cover.jpg";
     require(command_output("ffprobe -v error -show_entries stream=codec_name -of csv=p=0 " +
                            quote(cover)) == "mjpeg\n", "save actual JPEG artwork in the MIDI folder");

@@ -1,18 +1,29 @@
 cmake_minimum_required(VERSION 3.20)
-project(MusicCat VERSION 0.4.0
+project(MusicCat VERSION 0.5.0
     DESCRIPTION "macOS Apple Music recorder with optional MIDI and MusicXML transcription"
-    LANGUAGES CXX
+    LANGUAGES CXX OBJCXX
 )
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_OBJCXX_STANDARD 20)
+set(CMAKE_OBJCXX_STANDARD_REQUIRED ON)
+
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS src/apple_music.js src/playlist.py)
+file(READ src/apple_music.js MCAT_MUSIC_JS)
+file(READ src/playlist.py MCAT_PLAYLIST_PY)
+configure_file(src/scripts.hpp.in generated/scripts.hpp @ONLY)
 
 add_library(musiccat_core STATIC
     src/musiccat.cpp
     src/musiccat.hpp
+    src/album.mm
 )
 target_include_directories(musiccat_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
+target_include_directories(musiccat_core PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
+target_link_libraries(musiccat_core PRIVATE "-framework Foundation")
+set_source_files_properties(src/album.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
 target_compile_options(musiccat_core PRIVATE -Wall -Wextra -Wpedantic)
 
 add_executable(MusicCat main.cpp)
@@ -30,6 +41,8 @@ if(BUILD_TESTING)
     target_link_libraries(musiccat_processor_tests PRIVATE musiccat_core)
     target_compile_options(musiccat_processor_tests PRIVATE -Wall -Wextra -Wpedantic)
     add_test(NAME musiccat_processor_tests COMMAND musiccat_processor_tests)
+    find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    add_test(NAME musiccat_playlist_tests COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/playlist_tests.py)
 endif()
 
 install(TARGETS MusicCat RUNTIME DESTINATION bin)

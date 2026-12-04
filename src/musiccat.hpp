@@ -15,7 +15,7 @@
 
 namespace musiccat {
 
-inline constexpr const char* kVersion = "0.4.0";
+inline constexpr const char* kVersion = "0.5.0";
 
 struct Metadata {
     std::string id;
@@ -34,6 +34,8 @@ struct Metadata {
     int disc_count = 0;
     int bpm = 0;
     std::string source_path;
+    std::string album_details_json;
+    std::string catalog_details_json;
 };
 
 enum class PlayerState { unavailable, stopped, paused, playing };
@@ -56,6 +58,7 @@ struct Decision {
 };
 
 struct Policy {
+    double minimum_track_seconds = 5.0;
     double restart_window_seconds = 5.0;
     double end_window_seconds = 3.0;
     double stall_grace_seconds = 2.5;
@@ -115,7 +118,7 @@ public:
     Snapshot snapshot() const;
     Metadata enrich_metadata(const Metadata& base) const;
     std::optional<std::filesystem::path> export_artwork(
-        const Metadata& expected,
+        Metadata& expected,
         const std::filesystem::path& destination_base,
         std::string* error_message = nullptr) const;
 };
@@ -193,7 +196,10 @@ void print_model_status();
 void list_audio_devices();
 void preflight(const Config& config, Logger& logger, bool probe_device,
                bool require_music_access);
-void run_service(const Config& config, Logger& logger, bool stop_after_first_attempt = false);
+void run_service(const Config& config, Logger& logger, bool stop_after_first_attempt = false,
+                 const std::string& expected_id = {}, int ready_fd = -1,
+                 const std::string& downloaded_path = {});
+void run_playlist(const Config& config, Logger& logger, const std::string& name, int batch_size);
 void run_diagnostics(const Config& config, Logger& logger);
 
 std::string sanitize_component(const std::string& value, std::size_t max_bytes = 180);

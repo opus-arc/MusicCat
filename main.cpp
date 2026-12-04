@@ -1,6 +1,11 @@
 #include "src/musiccat.hpp"
 
 #include <cstdlib>
+#include <charconv>
+#include <string_view>
+#include <sys/stat.h>
+#include <fcntl.h>
+#include <csignal>
 #include <exception>
 #include <getopt.h>
 #include <iostream>
@@ -17,7 +22,17 @@ enum class Action {
 struct CliOptions {
     Action action = Action::none;
     std::optional<std::string> value;
+    std::optional<std::string> playlist;
+    std::optional<int> batch_size;
 };
+
+int positive_number(std::string_view input) {
+    int n = 0;
+    auto [end, error] = std::from_chars(input.data(), input.data() + input.size(), n);
+    if (error != std::errc{} || end != input.data() + input.size() || n < 1)
+        throw std::runtime_error("expected a positive integer");
+    return n;
+}
 
 bool select_action(CliOptions& options, Action action,
                    std::optional<std::string> value = std::nullopt) {
@@ -29,6 +44,21 @@ bool select_action(CliOptions& options, Action action,
 
 int cli_entry(int argc, char* argv[]) {
     CliOptions options;
+    if ((argc == 7 || argc == 8) && std::string_view(argv[1]) == "--playlist-worker") {
+        const std::string_view mode = argv[2], id = argv[3];
+        const int fd = positive_number(argv[4]);
+        struct stat s{};
+        if ((mode != "m" && mode != "r") || id.size() != 16 ||
+            id.find_first_not_of("0123456789ABCDEFabcdef") != std::string_view::npos ||
+            fd <= 2 || fstat(fd, &s) != 0 || !S_ISFIFO(s.st_mode))
+            throw std::runtime_error("invalid playlist worker arguments");
+        if (fcntl(fd, F_SETFD, FD_CLOEXEC) == -1) throw std::runtime_error("cannot configure playlist pipe");
+        std::signal(SIGPIPE, SIG_IGN);
+        musiccat::Config config{argv[5], argv[6], mode == "m" ? musiccat::RecordingMode::midi_only : musiccat::RecordingMode::archive};
+        musiccat::Logger logger(musiccat::log_path());
+        musiccat::run_service(config, logger, true, std::string(id), fd, argc == 8 ? argv[7] : "");
+        return EXIT_SUCCESS;
+    }
 
     // Compatibility with the original command-shaped interface.
     if (argc == 2) {
@@ -41,12 +71,14 @@ int cli_entry(int argc, char* argv[]) {
     }
 
     if (options.action == Action::none) {
-        enum LongOnly { help_zh = 1000, help_ja, list_devices, record_once, models };
+        enum LongOnly { help_zh = 1000, help_ja, list_devices, record_once, models, playlist, batch_size };
         static const option long_options[] = {
             {"help", no_argument, nullptr, 'h'},
             {"version", no_argument, nullptr, 'v'},
             {"record", no_argument, nullptr, 'r'},
             {"midi-only", no_argument, nullptr, 'm'},
+            {"playlist", required_argument, nullptr, playlist},
+            {"batch-size", required_argument, nullptr, batch_size},
             {"record-once", no_argument, nullptr, record_once},
             {"output", required_argument, nullptr, 'o'},
             {"device", required_argument, nullptr, 'd'},
@@ -65,6 +97,14 @@ int cli_entry(int argc, char* argv[]) {
         while ((option = getopt_long(argc, argv, "hvrmo:d:stl", long_options, nullptr)) != -1) {
             bool selected = false;
             switch (option) {
+                case playlist:
+                    if (options.playlist) throw std::runtime_error("duplicate --playlist");
+                    options.playlist = optarg;
+                    continue;
+                case batch_size:
+                    if (options.batch_size) throw std::runtime_error("duplicate --batch-size");
+                    options.batch_size = positive_number(optarg);
+                    continue;
                 case 'h': selected = select_action(options, Action::help); break;
                 case 'v': selected = select_action(options, Action::version); break;
                 case 'r': selected = select_action(options, Action::record); break;
@@ -88,6 +128,11 @@ int cli_entry(int argc, char* argv[]) {
                 return EXIT_FAILURE;
             }
         }
+        const bool recording = options.action == Action::record || options.action == Action::midi_only;
+        if (recording && !options.playlist && optind + 1 == argc) options.playlist = argv[optind++];
+        if (options.playlist && (!recording || options.playlist->empty()))
+            throw std::runtime_error("--playlist requires -m or -r and a playlist name");
+        if (options.batch_size && !options.playlist) throw std::runtime_error("--batch-size requires a playlist");
         if (optind != argc) {
             std::cerr << "mcat: unexpected positional argument: " << argv[optind] << '\n';
             return EXIT_FAILURE;
@@ -122,7 +167,8 @@ int cli_entry(int argc, char* argv[]) {
             config.mode = musiccat::RecordingMode::midi_only;
             [[fallthrough]];
         case Action::record:
-            musiccat::run_service(config, logger, false);
+            if (options.playlist) musiccat::run_playlist(config, logger, *options.playlist, options.batch_size.value_or(3));
+            else musiccat::run_service(config, logger, false);
             break;
         case Action::record_once:
             musiccat::run_service(config, logger, true);
