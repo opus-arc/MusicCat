@@ -26,6 +26,7 @@
 
 #include <pthread.h>
 #include <signal.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
@@ -962,6 +963,18 @@ std::optional<std::filesystem::path> AppleMusicClient::export_artwork(
     return std::nullopt;
 }
 
+std::optional<std::string> capture_input_issue(const std::filesystem::path& diagnostics) {
+    std::ifstream input(diagnostics);
+    if (!input) return "recording diagnostics are unavailable";
+    for (std::string line; std::getline(input, line);) {
+        if (line.find("coreaudio: unhandled buffer overrun") != std::string::npos ||
+            line.find("buffer size insufficient; buffered samples were dropped") != std::string::npos)
+            return "CoreAudio input samples were dropped";
+    }
+    if (input.bad()) return "recording diagnostics could not be read";
+    return std::nullopt;
+}
+
 Recorder::Recorder(Logger& logger) : logger_(logger) {}
 
 Recorder::~Recorder() {
@@ -985,7 +998,7 @@ void Recorder::start(const std::string& device, const std::filesystem::path& out
         if (input_fd >= 0) dup2(input_fd, STDIN_FILENO);
         if (null_fd >= 0) dup2(null_fd, STDOUT_FILENO);
         if (log_fd >= 0) dup2(log_fd, STDERR_FILENO);
-        execlp("sox", "sox", "--buffer", "131072", "-V1", "-t", "coreaudio", device.c_str(),
+        execlp("sox", "sox", "--buffer", "131072", "--no-show-progress", "-V2", "-t", "coreaudio", device.c_str(),
                "-b", "24", "-c", "2", "-G", output.c_str(), static_cast<char*>(nullptr));
         _exit(127);
     }
@@ -1309,7 +1322,8 @@ void Processor::process(ProcessingJob job) {
     double leading_trim = 0.0;
     double target_duration = job.metadata.duration_seconds;
     bool source_correlated = false;
-    if (std::filesystem::is_regular_file(job.metadata.source_path)) {
+    const std::filesystem::path source(job.metadata.source_path);
+    if (::strcasecmp(source.extension().c_str(), ".m4p") != 0 && std::filesystem::is_regular_file(source)) {
         try {
             const SourceAlignment alignment = align_to_downloaded_source(
                 job.metadata.source_path, job.raw_flac, job.metadata.duration_seconds);
@@ -1588,7 +1602,8 @@ void print_help() {
       -r, --record              Monitor Apple Music and record clean tracks
       -m, --midi-only           Keep Transkun MIDI and its folder cover for each complete track
           --playlist <name>     Process an existing Music playlist with -r or -m
-          --batch-size <n>      Tracks per download buffer (default 3)
+          --buffer-size <n>     Maximum tracks in the rolling download buffer (default 3)
+          --download-quality <q>  system, aac, lossless or hi-res (default system)
           --record-once         Stop after one completed or rejected attempt
 
     Configuration:
@@ -1635,7 +1650,8 @@ void print_help_zh() {
       -r, --record              监听 Apple Music 并录制完整、连续的曲目
       -m, --midi-only           逐曲用 Transkun 转录，只保存 MIDI 和 MIDI 文件夹封面
           --playlist <歌单名>   配合 -r 或 -m，分批下载、播放、核对并释放本轮下载
-          --batch-size <数量>   每批曲数，默认 3
+          --buffer-size <数量>  滚动下载缓冲的曲数上限，默认 3
+          --download-quality <档位>  system、aac、lossless 或 hi-res，默认 system
           --record-once         完成或隔离一次录音后自动退出
 
     配置:
@@ -1675,7 +1691,8 @@ void print_help_ja() {
     -r, --record              Apple Music を監視して完全な曲を録音
     -m, --midi-only           曲ごとに Transkun で MIDI に変換し、MIDI とフォルダのカバー画像を保存
         --playlist <名前>     指定したプレイリストを -r または -m で順番に録音
-        --batch-size <曲数>   一度にダウンロードする曲数（既定値 3）
+        --buffer-size <曲数>  先読みを含むダウンロード保持曲数の上限（既定値 3）
+        --download-quality <品質>  system、aac、lossless、hi-res（既定値 system）
     -o, --output <folder>     出力フォルダを設定
     -d, --device <name>       CoreAudio 録音デバイスを設定
     -s, --status              設定と再生状態を表示
@@ -1799,7 +1816,7 @@ void run_diagnostics(const Config& config, Logger& logger) {
     logger.info("Diagnostics passed: dependencies, output directory, Apple Music access, and capture device are usable.");
 }
 
-void run_playlist(const Config& config, Logger& logger, const std::string& name, int batch_size) {
+void run_playlist(const Config& config, Logger& logger, const std::string& name, int batch_size, const std::string& quality) {
     preflight(config, logger, false, true);
     uint32_t size = 0;
     _NSGetExecutablePath(nullptr, &size);
@@ -1807,7 +1824,7 @@ void run_playlist(const Config& config, Logger& logger, const std::string& name,
     if (_NSGetExecutablePath(executable.data(), &size) != 0) throw std::runtime_error("cannot locate mcat executable");
     std::vector<std::string> args{"python3", "-c", kPlaylistController, std::filesystem::canonical(executable.data()).string(),
         std::filesystem::absolute(config.output).string(), config.device,
-        config.mode == RecordingMode::midi_only ? "m" : "r", name, std::to_string(batch_size), kMusicAutomation};
+        config.mode == RecordingMode::midi_only ? "m" : "r", name, std::to_string(batch_size), quality, kMusicAutomation};
     std::vector<char*> argv;
     for (auto& arg : args) argv.push_back(arg.data());
     argv.push_back(nullptr);
@@ -1815,8 +1832,9 @@ void run_playlist(const Config& config, Logger& logger, const std::string& name,
     throw std::system_error(errno, std::generic_category(), "playlist mode requires python3");
 }
 
-void run_service(const Config& config, Logger& logger, bool stop_after_first_attempt,
+bool run_service(const Config& config, Logger& logger, bool stop_after_first_attempt,
                  const std::string& expected_id, int ready_fd, const std::string& downloaded_path) {
+    bool input_complete = true;
     const pid_t controller_pid = expected_id.empty() ? 0 : getppid();
     if (controller_pid == 1) throw std::runtime_error("playlist controller exited");
     ::signal(SIGINT, SIG_DFL);
@@ -2049,9 +2067,12 @@ void run_service(const Config& config, Logger& logger, bool stop_after_first_att
                     // Stop a Music AutoPlay transition while CoreAudio drains the track's tail.
                     std::string boundary = decision.kind == DecisionKind::complete ? "D" : "F";
                     if (decision.kind == DecisionKind::complete && snapshot.state == PlayerState::playing &&
-                        snapshot.metadata.id != expected_id && snapshot.position_seconds >= 0.0 &&
-                        snapshot.position_seconds <= 3.0 && snapshot.metadata.id.size() == 16) {
+                        snapshot.metadata.id != expected_id && snapshot.metadata.id.size() == 16 &&
+                        snapshot.metadata.id.find_first_not_of("0123456789ABCDEFabcdef") == std::string::npos) {
                         boundary += snapshot.metadata.id;
+                    } else if (decision.kind == DecisionKind::complete && snapshot.query_ok &&
+                               snapshot.state == PlayerState::stopped) {
+                        boundary += "S";
                     }
                     boundary += '\n';
                     if (write(ready_fd, boundary.data(), boundary.size()) != static_cast<ssize_t>(boundary.size()))
@@ -2066,6 +2087,13 @@ void run_service(const Config& config, Logger& logger, bool stop_after_first_att
                 capture->recorder->stop();
                 active_job->candidate_complete = decision.kind == DecisionKind::complete;
                 active_job->disposition_reason = decision.reason;
+                if (!expected_id.empty() && active_job->candidate_complete) {
+                    if (auto issue = capture_input_issue(active_job->raw_flac.string() + ".sox.log")) {
+                        active_job->candidate_complete = false;
+                        active_job->disposition_reason = *issue;
+                        input_complete = false;
+                    }
+                }
                 logger.info("Processing: " + active_job->metadata.title);
                 processor.enqueue(std::move(*active_job));
                 active_job.reset();
@@ -2121,6 +2149,7 @@ void run_service(const Config& config, Logger& logger, bool stop_after_first_att
         std::rethrow_exception(service_error);
     }
     logger.info("MusicCat stopped cleanly.");
+    return input_complete;
 }
 
 } // namespace musiccat

@@ -15,7 +15,7 @@
 
 namespace musiccat {
 
-inline constexpr const char* kVersion = "0.5.0";
+inline constexpr const char* kVersion = "0.5.1";
 
 struct Metadata {
     std::string id;
@@ -196,10 +196,11 @@ void print_model_status();
 void list_audio_devices();
 void preflight(const Config& config, Logger& logger, bool probe_device,
                bool require_music_access);
-void run_service(const Config& config, Logger& logger, bool stop_after_first_attempt = false,
+std::optional<std::string> capture_input_issue(const std::filesystem::path& diagnostics);
+bool run_service(const Config& config, Logger& logger, bool stop_after_first_attempt = false,
                  const std::string& expected_id = {}, int ready_fd = -1,
                  const std::string& downloaded_path = {});
-void run_playlist(const Config& config, Logger& logger, const std::string& name, int batch_size);
+void run_playlist(const Config& config, Logger& logger, const std::string& name, int batch_size, const std::string& quality);
 void run_diagnostics(const Config& config, Logger& logger);
 
 std::string sanitize_component(const std::string& value, std::size_t max_bytes = 180);

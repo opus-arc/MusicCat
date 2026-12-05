@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import re
 import select
 import shutil
 import signal
@@ -17,6 +18,10 @@ import time
 import uuid
 import xml.etree.ElementTree as ET
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor, wait
+from contextlib import contextmanager, nullcontext
+from itertools import islice
+from threading import Event
 
 
 def atomic_json(path, value):
@@ -53,6 +58,11 @@ def read_index(path):
         for track in value["tracks"].values():
             if not isinstance(track, dict) or not isinstance(track.get("metadata"), dict):
                 return None
+            aliases = track.get("alternatePersistentIDs", [])
+            if not isinstance(aliases, list) or not all(isinstance(i, str) for i in aliases):
+                return None
+            if "catalog" in track and not isinstance(track["catalog"], dict):
+                return None
             takes = track.get("takes", [])
             if not isinstance(takes, list) or any(
                 not isinstance(take, dict)
@@ -67,7 +77,36 @@ def read_index(path):
     return None
 
 
-def midi_track_ok(data):
+def album_index(mirror, visible):
+    current, backup = read_index(visible), read_index(mirror)
+    if not current:
+        return backup
+    if not backup or current == backup or current.get("album") != backup.get("album"):
+        return current
+    # A copied library and a surviving mirror can each contain a valid, unique take.
+    for ident, saved in backup["tracks"].items():
+        if ident not in current["tracks"]:
+            current["tracks"][ident] = saved
+            continue
+        track = current["tracks"][ident]
+        if saved.get("catalogID") and not track.get("catalogID"):
+            track["catalogID"] = saved["catalogID"]
+        if saved.get("alternatePersistentIDs"):
+            track["alternatePersistentIDs"] = list(dict.fromkeys(
+                track.get("alternatePersistentIDs", []) + saved["alternatePersistentIDs"]))
+        if saved.get("takes"):
+            takes = track.get("takes", [])
+            def content(take):
+                return (take["mode"], tuple(sorted((r, f.get("sha256")) for r, f in take["files"].items()
+                                                   if isinstance(f, dict))))
+            published = {content(take) for take in takes}
+            track["takes"] = [take for take in saved["takes"] if content(take) not in published] + takes
+    return current
+
+
+def midi_note_count(data):
+    """Return the number of note-on events, or None for a malformed chunk."""
+    notes = 0
     """Validate SMF event boundaries, running status and the final end-of-track event."""
     offset = 0
     running = None
@@ -88,19 +127,21 @@ def midi_track_ok(data):
     while offset < len(data):
         variable_length()
         if offset >= len(data):
-            return False
+            return None
         status = data[offset]
         if status >= 128:
             offset += 1
             running = status if status < 240 else None
         elif running is None:
-            return False
+            return None
         else:
             status = running
         if status < 240:
             size = 1 if status >> 4 in (12, 13) else 2
             if offset + size > len(data) or any(byte >= 128 for byte in data[offset : offset + size]):
-                return False
+                return None
+            if status >> 4 == 9 and data[offset + 1] > 0:
+                notes += 1
         elif status in (0xF0, 0xF7):
             size = variable_length()
         elif status == 0xFF and offset < len(data):
@@ -108,11 +149,11 @@ def midi_track_ok(data):
             offset += 1
             size = variable_length()
             if kind == 0x2F:
-                return size == 0 and offset == len(data)
+                return notes if size == 0 and offset == len(data) else None
         else:
-            return False
+            return None
         offset += size
-    return False
+    return None
 
 
 def artifact_ok(path, role, spec, track):
@@ -129,13 +170,16 @@ def artifact_ok(path, role, spec, track):
                 magic, header_size, fmt, tracks, division = struct.unpack(">4sIHHH", f.read(14))
                 if magic != b"MThd" or header_size != 6 or fmt > 2 or not tracks or not division:
                     return False
+                notes = 0
                 for _ in range(tracks):
                     kind, size = struct.unpack(">4sI", f.read(8))
                     if kind != b"MTrk" or not size or size > spec["size"] - f.tell():
                         return False
-                    if not midi_track_ok(f.read(size)):
+                    count = midi_note_count(f.read(size))
+                    if count is None:
                         return False
-                return f.tell() == spec["size"]
+                    notes += count
+                return notes > 0 and f.tell() == spec["size"]
         if role == "cover":
             with path.open("rb") as f:
                 if f.read(2) != b"\xff\xd8" or spec["size"] < 4:
@@ -187,6 +231,85 @@ class Library:
         self.mode = mode
         self.required = set(required)
 
+        self.local_errors = {}
+        self.inventory = {}
+        self.by_id, self.by_catalog = {}, {}
+        self.next_scan = 0
+
+    def refresh(self, force=False):
+        if not force and time.monotonic() < self.next_scan:
+            return
+        self.next_scan = time.monotonic() + 2
+        names = {p.parent.name for p in self.library.glob("*/album.json")}
+        names.update(p.stem for p in self.index.glob("*.json") if not p.name.endswith(".damaged.json"))
+        modified = set(self.inventory) != names
+        for name in self.inventory.keys() - names:
+            del self.inventory[name]
+        for name in names:
+            mirror = self.index / (name + ".json")
+            visible = self.library / name / "album.json"
+            stamps = []
+            for path in (mirror, visible):
+                try:
+                    st = path.stat()
+                    stamps.append((st.st_ino, st.st_mtime_ns, st.st_size))
+                except FileNotFoundError:
+                    stamps.append(None)
+            if name in self.inventory and self.inventory[name][0] == stamps:
+                continue
+            identities, catalog = set(), []
+            doc = album_index(mirror, visible)
+            if doc and doc.get("folder", name) == name:
+                for key, t in doc["tracks"].items():
+                    if t.get("takes"):
+                        identities.add(key)
+                        identities.update(t.get("alternatePersistentIDs", []))
+                        store = t.get("catalogID") or (t.get("catalog") or {}).get("trackId")
+                        if store:
+                            catalog.append((str(store), key))
+            self.inventory[name] = (stamps, identities, catalog)
+            modified = True
+        if modified:
+            self.by_id.clear()
+            self.by_catalog.clear()
+            for name, (_, identities, catalog) in self.inventory.items():
+                for ident in identities:
+                    self.by_id.setdefault(ident, []).append(name)
+                for store, key in catalog:
+                    self.by_catalog.setdefault(store, []).append((name, key))
+
+    def identify(self, ident, store, *, recorded=False):
+        """Associate only an exact native catalog song ID with validated files."""
+        if not store:
+            return False
+        self.refresh(force=recorded)
+        candidates = ([(name, ident) for name in self.by_id.get(ident, [])] if recorded
+                      else self.by_catalog.get(store, []))
+        for name, key in candidates:
+            if not self.verify(key, rebuild=True):
+                continue
+            mirror = self.index / (name + ".json")
+            visible = self.library / name / "album.json"
+            with mirror.with_suffix(".lock").open("a") as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                doc = album_index(mirror, visible)
+                if not doc or key not in doc["tracks"]:
+                    continue
+                t = doc["tracks"][key]
+                known = t.get("catalogID") or (t.get("catalog") or {}).get("trackId")
+                if (known and str(known) != store) or (not recorded and not known):
+                    continue
+                t["catalogID"] = store
+                if key != ident:
+                    aliases = t.setdefault("alternatePersistentIDs", [])
+                    if ident not in aliases:
+                        aliases.append(ident)
+                atomic_json(mirror, doc)
+                atomic_json(visible, doc)
+            self.refresh(force=True)
+            return self.verify(ident)
+        return False
+
     def restore(self, album, path, role, spec, track):
         # Restore an identified artifact inside its album. Preserve any conflicting bytes.
         for parent, dirs, names in os.walk(self.library, followlinks=False):
@@ -197,91 +320,203 @@ class Library:
                     continue
                 if not artifact_ok(source, role, spec, track):
                     continue
-                path.parent.mkdir(parents=True, exist_ok=True)
-                for n in range(10000):
-                    dest = path if n == 0 else path.with_name(f"{path.stem} (recovered {n}){path.suffix}")
-                    try:
-                        os.link(source, dest)
-                    except FileExistsError:
-                        continue
-                    except OSError:
-                        try:
-                            writer = dest.open("xb")
-                        except FileExistsError:
-                            continue
-                        try:
-                            with writer, source.open("rb") as src:
-                                shutil.copyfileobj(src, writer)
-                        except BaseException:
-                            dest.unlink(missing_ok=True)
-                            raise
-                    spec["path"] = str(dest.relative_to(album))
-                    print(f"Recovered {role}: {dest}", flush=True)
-                    return True
+                return self.publish_recovered(album, source, path, role, spec, track)
         return False
 
-    def verify(self, track_id):
+    @staticmethod
+    def publish_recovered(album, source, path, role, spec, track):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        for n in range(10000):
+            dest = path if n == 0 else path.with_name(f"{path.stem} (recovered {n}){path.suffix}")
+            try:
+                os.link(source, dest)
+            except FileExistsError:
+                if dest.resolve() == dest.absolute() and artifact_ok(dest, role, spec, track):
+                    spec["path"] = str(dest.relative_to(album))
+                    return True
+                continue
+            except OSError:
+                try:
+                    writer = dest.open("xb")
+                except FileExistsError:
+                    continue
+                try:
+                    with writer, source.open("rb") as src:
+                        shutil.copyfileobj(src, writer)
+                except BaseException:
+                    dest.unlink(missing_ok=True)
+                    raise
+            spec["path"] = str(dest.relative_to(album))
+            print(f"Recovered {role}: {dest}", flush=True)
+            return True
+        return False
+
+    def regenerate(self, album, take, role, metadata):
+        files = take["files"]
+        if role not in ("midi", "score", "m4a"):
+            return False
+        source_role = "midi" if role == "score" else "flac"
+        source = files.get(source_role, {})
+        if not isinstance(source, dict) or not isinstance(source.get("path"), str):
+            return False
+        relative = Path(source["path"])
+        audio = album / relative
+        if (relative.is_absolute() or ".." in relative.parts or audio.resolve() != audio.absolute()
+            or not artifact_ok(audio, source_role, source, metadata)):
+            return False
+        folder, extension = {"midi": ("midi", ".mid"), "score": ("score", ".musicxml"), "m4a": ("", ".m4a")}[role]
+        dest = album / folder / (audio.stem + extension)
+        if dest.resolve() != dest.absolute():
+            return False
+        # The indexed, validated source already contains the original performance.
+        # Keep a failed local conversion pending instead of starting another Music recording.
+        with tempfile.TemporaryDirectory(prefix=".mcat-repair-", dir=album) as tmp:
+            stage = Path(tmp) / ("result" + extension)
+            if role == "midi":
+                wav = Path(tmp) / "input.wav"
+                subprocess.run(["ffmpeg", "-v", "error", "-nostdin", "-i", str(audio), "-map", "0:a:0",
+                                "-ar", "44100", "-ac", "2", "-c:a", "pcm_s16le", str(wav)],
+                               check=True, timeout=3600)
+                subprocess.run(["transkun", str(wav), str(stage)], check=True, timeout=3600,
+                               stdout=subprocess.DEVNULL)
+            elif role == "m4a":
+                subprocess.run(["ffmpeg", "-v", "error", "-nostdin", "-i", str(audio), "-map", "0:a:0",
+                                "-map", "0:v?", "-map_metadata", "0", "-c:a", "aac", "-b:a", "256k",
+                                "-c:v", "copy", "-disposition:v:0", "attached_pic", str(stage)],
+                               check=True, timeout=3600)
+            else:
+                subprocess.run(["midiscribe", str(audio), str(stage), "--title", metadata["name"],
+                                "--composer", metadata.get("composer", ""), "--artist", metadata.get("artist", "")],
+                               check=True, timeout=7200, stdout=subprocess.DEVNULL)
+            spec = {"size": stage.stat().st_size, "sha256": sha256(stage), "sourceSHA256": source["sha256"]}
+            if not artifact_ok(stage, role, spec, metadata):
+                raise ValueError("local conversion produced an invalid " + role)
+            if not self.publish_recovered(album, stage, dest, role, spec, metadata):
+                raise RuntimeError("could not publish the regenerated " + role)
+            files[role] = spec
+            return True
+
+    def verify(self, track_id, rebuild=False):
+        if rebuild:
+            self.local_errors.pop(track_id, None)
+            if self.verify(track_id):
+                return True
         if not self.library.is_dir():
             return False
-        candidates = set(self.index.glob("*.json")) if self.index.is_dir() else set()
-        candidates.update(self.index / (p.parent.name + ".json") for p in self.library.glob("*/album.json"))
-        # Prefer the independent index when the entire album directory has been renamed.
-        for mirror in sorted(candidates, key=lambda path: (not path.is_file(), path.name)):
-            if mirror.name.endswith(".damaged.json"):
-                continue
-            album = self.library / mirror.stem
+        self.refresh()
+        for name in sorted(self.by_id.get(track_id, [])):
+            mirror = self.index / (name + ".json")
+            album = self.library / name
             if album.is_symlink() or (album.exists() and not album.is_dir()):
                 continue
             visible = album / "album.json"
-            doc = read_index(mirror) or read_index(visible)
-            if not doc or doc.get("folder", mirror.stem) != mirror.stem or track_id not in doc["tracks"]:
-                continue
             album.mkdir(parents=True, exist_ok=True)
             self.index.mkdir(parents=True, exist_ok=True)
             with mirror.with_suffix(".lock").open("a") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX)
-                doc = read_index(mirror) or read_index(visible)
-                if (
-                    not doc
-                    or doc.get("folder", mirror.stem) != mirror.stem
-                    or track_id not in doc["tracks"]
-                ):
+                doc = album_index(mirror, visible)
+                if not doc or doc.get("folder", name) != name:
                     continue
-                track = doc["tracks"][track_id]
+                track = doc["tracks"].get(track_id)
+                if not track or not track.get("takes"):
+                    track = next((t for t in doc["tracks"].values()
+                                  if track_id in t.get("alternatePersistentIDs", [])), None)
+                if not track:
+                    continue
                 for take in reversed(track.get("takes", [])):
-                    if take["mode"] != self.mode:
+                    if self.mode == "r" and take["mode"] != "r":
                         continue
                     roles = self.required | ({"cover"} if take.get("artworkExpected") else set())
-                    if not roles.issubset(take["files"]):
+                    if not rebuild and not roles.issubset(take["files"]):
                         continue
                     repaired = False
                     for role in sorted(roles):
-                        spec = take["files"][role]
-                        if (
-                            not isinstance(spec, dict)
-                            or not isinstance(spec.get("path"), str)
-                            or not spec["path"]
-                        ):
-                            break
-                        relative = Path(spec["path"])
-                        path = album / relative
-                        if (
-                            relative.is_absolute()
-                            or ".." in relative.parts
-                            or path.resolve() != path.absolute()
-                        ):
-                            break
-                        if not artifact_ok(path, role, spec, track["metadata"]):
-                            if not self.restore(album, path, role, spec, track["metadata"]):
+                        spec = take["files"].get(role)
+                        if isinstance(spec, dict) and isinstance(spec.get("path"), str) and spec["path"]:
+                            relative = Path(spec["path"])
+                            path = album / relative
+                            if relative.is_absolute() or ".." in relative.parts or path.resolve() != path.absolute():
                                 break
-                            repaired = True
+                            if artifact_ok(path, role, spec, track["metadata"]):
+                                continue
+                            if self.restore(album, path, role, spec, track["metadata"]):
+                                repaired = True
+                                continue
+                        try:
+                            if not rebuild or not self.regenerate(album, take, role, track["metadata"]):
+                                break
+                        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+                            self.local_errors[track_id] = f"local {role} conversion: {error}"
+                            break
+                        atomic_json(mirror, doc)
+                        atomic_json(visible, doc)
                     else:
+                        if self.mode == "m" and take["mode"] == "r" and "cover" in roles:
+                            midi_dir = (album / take["files"]["midi"]["path"]).parent
+                            cover = dict(take["files"]["cover"])
+                            destination = midi_dir / "Cover.jpg"
+                            if destination.resolve() != destination.absolute():
+                                continue
+                            if not artifact_ok(destination, "cover", cover, track["metadata"]):
+                                if not self.restore(album, destination, "cover", cover, track["metadata"]):
+                                    continue
                         if repaired or read_index(mirror) != doc:
                             atomic_json(mirror, doc)
                         if repaired or read_index(visible) != doc:
                             atomic_json(visible, doc)
+                        self.local_errors.pop(track_id, None)
                         return True
         return False
+
+
+def mp4_boxes(file, end):
+    while file.tell() < end:
+        start = file.tell()
+        size, tag = struct.unpack(">I4s", file.read(8))
+        if size == 1:
+            size = struct.unpack(">Q", file.read(8))[0]
+        if size == 0:
+            size = end - start
+        if size < file.tell() - start or start + size > end:
+            raise ValueError("incomplete MP4 box")
+        yield tag, start + size
+        file.seek(start + size)
+
+
+def catalog_song_id(track):
+    """Read the native download's catalog identifier without opening any audio samples."""
+    if not track.get("path") or track.get("cloud") not in ("subscription", "purchased", "matched"):
+        return None
+    path = Path(track["path"])
+    try:
+        if path.suffix.lower() == ".movpkg":
+            boot = path / "boot.xml"
+            if boot.stat().st_size <= 2 * 1024 * 1024:
+                ids = set(re.findall(rb"P[0-9]+_A([1-9][0-9]*)_", boot.read_bytes()))
+                if len(ids) == 1:
+                    return ids.pop().decode("ascii")
+        elif path.suffix.lower() == ".m4p":
+            # Walk the MP4 metadata hierarchy; cnID is the iTunes catalog song ID.
+            with path.open("rb") as f:
+                end = path.stat().st_size
+                for wanted in (b"moov", b"udta", b"meta", b"ilst", b"cnID", b"data"):
+                    for tag, child_end in mp4_boxes(f, end):
+                        if tag == wanted:
+                            end = child_end
+                            if tag == b"meta":
+                                f.seek(4, 1)
+                            break
+                    else:
+                        return None
+                length = end - f.tell()
+                if length in (12, 16):
+                    data_type, _ = struct.unpack(">II", f.read(8))
+                    value = int.from_bytes(f.read(length - 8), "big")
+                    if data_type in (0, 21, 22) and value:
+                        return str(value)
+    except (OSError, ValueError, struct.error):
+        pass
+    return None
 
 
 def download_signature(t):
@@ -294,6 +529,11 @@ def download_signature(t):
             st = path.stat()
             if not st.st_size or st.st_size < (t.get("size") or 0):
                 return None
+            if path.suffix.lower() == ".m4p":
+                with path.open("rb") as f:
+                    boxes = {tag for tag, end in mp4_boxes(f, st.st_size)}
+                if not {b"ftyp", b"moov", b"mdat"}.issubset(boxes):
+                    return None
             return (str(path), st.st_size, st.st_mtime_ns)
         if path.suffix.lower() != ".movpkg" or not path.is_dir():
             return None
@@ -339,7 +579,7 @@ def download_signature(t):
                 len(ranges) == len(times) and sorted(ranges) == sorted(s.st_size for s in segs)
             ):
                 return (str(path), size, max(s.st_mtime_ns for s in segs))
-    except (OSError, UnicodeError, ValueError, ET.ParseError):
+    except (OSError, UnicodeError, ValueError, struct.error, ET.ParseError):
         pass
     return None
 
@@ -402,7 +642,7 @@ def requirements(mode):
     return roles
 
 
-def capture(binary, root, device, mode, music, active, t):
+def capture(binary, root, device, mode, music, active, t, prefetch):
     read_fd, write_fd = os.pipe()
     try:
         proc = subprocess.Popen(
@@ -416,8 +656,15 @@ def capture(binary, root, device, mode, music, active, t):
     finally:
         os.close(write_fd)
 
-    def wait_message(expected, seconds):
-        value = os.read(read_fd, 1) if select.select([read_fd], [], [], seconds)[0] else b""
+    def wait_message(expected, seconds, recording=False):
+        deadline = time.monotonic() + seconds
+        value = b""
+        while time.monotonic() < deadline:
+            if recording:
+                prefetch()
+            if select.select([read_fd], [], [], min(0.25, max(0, deadline - time.monotonic())))[0]:
+                value = os.read(read_fd, 1)
+                break
         if not value or value not in expected:
             raise RuntimeError(
                 "capture did not report " + ("ready" if expected == b"R" else "track completion")
@@ -427,12 +674,25 @@ def capture(binary, root, device, mode, music, active, t):
     try:
         wait_message(b"R", 35)
         music("play", **active, id=t["id"])
-        boundary = wait_message(b"DF", max(60, t["seconds"] + 65))
-        successor = os.read(read_fd, 32).decode("ascii").strip()
-        stopped = music("stop", **active, id=t["id"], successor=successor, naturalEnd=boundary == b"D")
+        boundary = wait_message(b"DF", max(60, t["seconds"] + 65), recording=True)
+        transition = os.read(read_fd, 32).decode("ascii").strip()
+        successor = transition if re.fullmatch(r"[0-9a-fA-F]{16}", transition) else ""
+        stopped = music("stop", **active, id=t["id"], successor=successor,
+                        observedStop=transition == "S", naturalEnd=boundary == b"D")
+        if boundary == b"D" and stopped != "autoplay" and music("state") == "playing":
+            print(f"Music is still playing after {t['id']}; observed successor {successor or '(unresolved)'}", flush=True)
         if stopped == "autoplay":
             print(f"Stopped Music AutoPlay after {t['id']}", flush=True)
-        if proc.wait(timeout=4 * 3600) != 0:
+        deadline = time.monotonic() + 4 * 3600
+        while proc.poll() is None and time.monotonic() < deadline:
+            prefetch()
+            try:
+                proc.wait(timeout=0.4)
+            except subprocess.TimeoutExpired:
+                pass
+        if proc.poll() == os.EX_TEMPFAIL:
+            raise RuntimeError("CoreAudio input samples were dropped or capture diagnostics were unavailable")
+        if proc.poll() != 0:
             raise RuntimeError("recording worker failed")
     finally:
         os.close(read_fd)
@@ -440,6 +700,142 @@ def capture(binary, root, device, mode, music, active, t):
             proc.send_signal(signal.SIGINT)
             proc.wait()
         music("stop", **active, id=t["id"])
+
+
+DOWNLOAD_POLL = 1.0
+DOWNLOAD_TIMEOUT = 300
+
+
+class DownloadRejected(RuntimeError):
+    """Music identified a failed request and confirmed that the track is remote."""
+
+
+class DownloadWindow:
+    """One native transfer at a time. Only the controller thread owns slots and writes the journal."""
+
+    def __init__(self, controller, pool):
+        self.controller = controller
+        self.music = controller.music
+        self.owned = controller.j["owned"]
+        self.pool, self.cancel = pool, Event()
+        self.plan, self.ready = [], {}
+        self.job = None
+
+    def status(self, ident):
+        track = self.music("status", id=ident)
+        if track["id"] != ident:
+            raise RuntimeError("Music returned a different track while checking the download")
+        return track
+
+    def fetch(self, ident, track, request, resumed, allow_blank):
+        signature = download_signature(track)
+        watch_errors = already_local = False
+        # A previously submitted native transfer can finish even while mcat is stopped.
+        if request and resumed:
+            for _ in range(4):
+                if self.cancel.wait(DOWNLOAD_POLL):
+                    raise RuntimeError("prefetch interrupted")
+                track = self.status(ident)
+                if track["path"]:
+                    request = False
+                    break
+        if request and not self.cancel.is_set():
+            receipt = self.music("download", ids=[ident])
+            if isinstance(receipt, dict):
+                watch_errors = receipt.get("watchErrors")
+                already_local = receipt.get("alreadyLocal")
+            if not already_local:
+                print(f"Requested download: {ident}", flush=True)
+        deadline = time.monotonic() + DOWNLOAD_TIMEOUT
+        last_error = ""
+        while time.monotonic() < deadline:
+            if self.cancel.wait(DOWNLOAD_POLL):
+                raise RuntimeError("prefetch interrupted")
+            if watch_errors:
+                try:
+                    failure = self.music("downloadFailure", ids=[ident], allowBlank=allow_blank)
+                except (RuntimeError, subprocess.SubprocessError):
+                    failure = None
+                if failure and failure["id"] == ident:
+                    raise DownloadRejected("Music download failed: " + failure["reason"])
+            try:
+                track = self.status(ident)
+            except (RuntimeError, subprocess.SubprocessError) as error:
+                last_error = str(error)
+                continue
+            current = download_signature(track)
+            if current and current == signature:
+                return track, current, already_local
+            signature = current
+        raise RuntimeError("download did not finish" + (": " + last_error if last_error else ""))
+
+    def pump(self):
+        if self.job:
+            ident, stage, future, fresh = self.job
+            if not future.done():
+                return
+            self.job = None
+            try:
+                result = future.result()
+                if stage == "probe":
+                    track = result
+                    request = not track["path"] and track["kind"] in ("sharedTrack", "URLTrack", "urlTrack")
+                    if request and track["cloud"] not in ("subscription", "purchased", "matched", "uploaded"):
+                        raise RuntimeError("Music has no downloadable cloud asset")
+                    if not request and (not track["path"] or not Path(track["path"]).exists()):
+                        raise RuntimeError("Music has no downloadable asset or its local file is missing")
+                    fresh = request and ident not in self.owned
+                    if fresh:
+                        self.owned[ident] = {"path": None}
+                        self.controller.save()  # Persist ownership before sending the native download command.
+                    allow_blank = not any(i != ident and not v.get("path") for i, v in self.owned.items())
+                    future = self.pool.submit(self.fetch, ident, track, request, request and not fresh, allow_blank)
+                    self.job = (ident, "fetch", future, fresh)
+                else:
+                    track, signature, already_local = result
+                    if already_local and fresh:
+                        del self.owned[ident]
+                        self.controller.save()
+                    self.controller.remember_download(ident, track, signature)
+                    self.ready[ident] = track
+            except (RuntimeError, subprocess.SubprocessError) as error:
+                if isinstance(error, DownloadRejected) and ident in self.owned and not self.owned[ident].get("path"):
+                    del self.owned[ident]
+                self.controller.j["failures"][ident] = {"stage": "download", "reason": str(error)}
+                self.controller.save()
+                self.ready[ident] = error
+            return
+
+        occupied = set(self.owned) | {i for i, result in self.ready.items() if isinstance(result, dict)}
+        for ident in self.plan:
+            if ident not in self.ready and (ident in occupied or len(occupied) < self.controller.batch):
+                self.job = (ident, "probe", self.pool.submit(self.status, ident), False)
+                return
+
+    def set_plan(self, ids):
+        self.plan = ids
+        self.ready = {i: result for i, result in self.ready.items() if i in ids}
+
+    def take(self, ident):
+        if ident not in self.plan:
+            self.plan.insert(0, ident)
+        while ident not in self.ready:
+            self.pump()
+            if self.job:
+                wait([self.job[2]], timeout=0.25)
+            elif ident not in self.ready:
+                # pump may just have delivered an earlier transfer. Try scheduling once more.
+                self.pump()
+                if not self.job and ident not in self.ready:
+                    return None
+        result = self.ready[ident]
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+    def retire(self, ident):
+        self.plan = [i for i in self.plan if i != ident]
+        self.ready.pop(ident, None)
 
 
 class Playlist:
@@ -483,9 +879,18 @@ class Playlist:
             self.j["active"] = None
             self.save()
 
+    @staticmethod
+    def file_identity(path):
+        try:
+            st = Path(path).stat()
+        except OSError as error:
+            raise RuntimeError(f"could not identify downloaded file {path}: {error}") from error
+        return [st.st_dev, st.st_ino, getattr(st, "st_birthtime", None)]
+
     def remember_download(self, ident, track, signature):
         owned = self.j["owned"].get(ident)
         if signature and owned is not None and not owned.get("path"):
+            owned["fileIdentity"] = self.file_identity(track["path"])
             owned["path"] = track["path"]
             self.save()
 
@@ -500,6 +905,8 @@ class Playlist:
                 break
             if not original or not status["path"] or status["path"] != original:
                 raise RuntimeError(f"download identity changed for {ident}; cleanup saved for inspection")
+            if owned.get("fileIdentity") and self.file_identity(original) != owned["fileIdentity"]:
+                raise RuntimeError(f"download file was replaced for {ident}; cleanup saved for inspection")
             if music_session_locked():
                 reason = "Mac locked. Waiting to remove this download after unlock."
                 self.j["failures"][ident] = {"stage": "waitingForUnlock", "reason": reason}
@@ -536,11 +943,11 @@ class Playlist:
             time.sleep(0.5)
         raise RuntimeError(f"Music has not confirmed removal of {ident}; cleanup remains pending")
 
-    def run_batch(self, ids):
+    def run_batch(self, ids, ahead, active=None):
         info, batch_ids = {}, []
         for ident in ids:
             try:
-                t = self.music("status", id=ident)
+                t = self.music("status", id=ident, **(active or {}))
                 if t["id"] != ident:
                     raise ValueError("Music returned another track")
                 if not isinstance(t["seconds"], (int, float)) or t["seconds"] <= 0:
@@ -550,160 +957,117 @@ class Playlist:
             except (RuntimeError, ValueError, subprocess.SubprocessError) as e:
                 self.failed(ident, e)
         if not batch_ids:
+            if active:
+                self.dispose_list()
             return
         print("Buffer: " + " / ".join(info[i]["title"] for i in batch_ids), flush=True)
-        active = {"token": uuid.uuid4().hex, "pid": None}
-        self.j["active"] = active
-        self.save()
-        active["pid"] = self.music("create", **active)
-        self.save()
-        try:
-            if self.music("fill", **active, ids=batch_ids) != batch_ids:
-                raise RuntimeError("buffer does not match requested order")
-        except (RuntimeError, subprocess.SubprocessError) as e:
-            for i in batch_ids:
-                self.failed(i, e)
-            self.dispose_list()
-            return
-        todo = []
-        missing = []
-        for ident in batch_ids:
-            track = info[ident]
-            downloaded = download_signature(track)
-            self.remember_download(ident, track, downloaded)
-            if self.library.verify(ident):
-                continue
-            if not downloaded:
-                if (
-                    track["kind"] in ("sharedTrack", "URLTrack", "urlTrack")
-                    and not track["path"]
-                    and track["cloud"] in ("subscription", "purchased", "matched", "uploaded")
-                ):
-                    self.j["owned"].setdefault(ident, {"path": None})
-                    missing.append(ident)
-                elif track["kind"] != "fileTrack" or not track["path"] or not Path(track["path"]).exists():
-                    self.failed(ident, "Music has no downloadable asset or its local file is missing")
-                    continue
-            todo.append(ident)
-        watch_errors = False
-        if missing:
-            # Commit ownership before the download Apple event, including on interruption.
+        if active is None:
+            active = {"token": uuid.uuid4().hex, "pid": None, "order": batch_ids}
+            self.j["active"] = active
+            self.save()
+            active["pid"] = self.music("create", **active)
             self.save()
             try:
-                receipt = self.music("download", **active, ids=missing)
-                watch_errors = isinstance(receipt, dict) and receipt.get("watchErrors")
-            except (RuntimeError, subprocess.SubprocessError) as error:
-                for ident in missing:
-                    self.failed(ident, error)
-                    todo.remove(ident)
-        ready, last = set(), {}
-        waiting = set(todo)
-        deadline = time.monotonic() + 300
-        while waiting and time.monotonic() < deadline:
-            if watch_errors and waiting.intersection(missing):
+                if self.music("fill", **active, ids=batch_ids) != batch_ids:
+                    raise RuntimeError("buffer does not match requested order")
+            except (RuntimeError, subprocess.SubprocessError) as e:
+                for i in batch_ids:
+                    self.failed(i, e)
+                self.dispose_list()
+                return
+
+        window = self.downloads
+        def unresolved(ident):
+            return (ident in self.j["owned"] and not self.j["owned"][ident].get("path")
+                    or window.job is not None and window.job[0] == ident)
+        window.set_plan([i for i in batch_ids + ahead if i not in self.library.local_errors
+                         and (unresolved(i) or not self.library.verify(i))])
+        deferred = []
+        for ident in batch_ids:
+            valid = self.library.verify(ident, rebuild=True)
+            if not valid and ident in self.library.local_errors:
+                self.failed(ident, self.library.local_errors[ident])
+                window.retire(ident)
+                continue
+            if valid and not unresolved(ident):
+                # An interruption may have happened after publication and before removal.
+                self.remember_download(ident, info[ident], download_signature(info[ident]))
+            else:
                 try:
-                    # Keep the submitted set intact: a blank filename cannot identify one of several requests.
-                    failure = self.music("downloadFailure", **active, ids=missing)
-                except (RuntimeError, subprocess.SubprocessError):
-                    watch_errors = False
-                else:
-                    if failure and failure["id"] in waiting:
-                        ident = failure["id"]
-                        if self.j["owned"].get(ident) == {"path": None}:
-                            del self.j["owned"][ident]
-                            self.failed(ident, "Music download failed: " + failure["reason"])
-                            waiting.remove(ident)
-                            self.save()
-            for ident in list(waiting):
-                try:
-                    track = self.music("status", id=ident, **active)
-                    if track["id"] != ident:
-                        raise RuntimeError("Music returned another track while checking the download")
+                    track = window.take(ident)
+                    if track is None:  # A failed or unconfirmed transfer still occupies the last slot.
+                        deferred.append(ident)
+                        window.retire(ident)
+                        continue
+                    store = catalog_song_id(track)
+                    if not self.library.verify(ident):
+                        if self.library.identify(ident, store):
+                            print(f"Reused catalog recording {store}: {ident}", flush=True)
+                        else:
+                            self.record(active, track)
+                            self.library.refresh(force=True)
+                            self.library.identify(ident, store, recorded=True)
                 except (RuntimeError, subprocess.SubprocessError) as error:
                     self.failed(ident, error)
-                    waiting.remove(ident)
-                    continue
-                info[ident] = track
-                current = download_signature(track)
-                if current and current == last.get(ident):
-                    ready.add(ident)
-                    waiting.remove(ident)
-                last[ident] = current
-                self.remember_download(ident, track, current)
-            if waiting:
-                time.sleep(1)
-        for i in todo:
-            if i not in ready:
-                if i not in self.last_error:
-                    self.failed(i, "download did not finish")
-                continue
-            try:
-                self.record(active, info[i])
-            except (RuntimeError, subprocess.SubprocessError) as e:
-                self.failed(i, e)
-        # Finish the entire buffer audit before the first download is removed.
-        verified = []
-        for ident in batch_ids:
+                    if unresolved(ident):
+                        window.retire(ident)
+                        self.save()
+                        continue
             if self.library.verify(ident):
                 self.j["failures"].pop(ident, None)
-                verified.append(ident)
+                try:
+                    self.evict(ident, active)
+                except (RuntimeError, subprocess.SubprocessError) as error:
+                    self.j["failures"][ident] = {"stage": "removeDownload", "reason": str(error)}
+                    self.save()
+                    raise
             elif ident not in self.last_error:
                 self.failed(ident, "required recording artifacts missing or damaged")
+            self.save()
+            window.retire(ident)
+
+        # Recheck the complete batch, including tracks whose downloads have already been removed.
+        for ident in batch_ids:
+            if ident not in deferred and ident not in self.last_error and not self.library.verify(ident):
+                self.failed(ident, "recording changed before the final buffer check")
         self.save()
-        self.finish_cleanup(verified, active)
         self.dispose_list()
+        return deferred
 
-    def finish_cleanup(self, verified, active):
-        for ident in verified:
+    def run(self, quality_scope=lambda needed: nullcontext()):
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="mcat-download") as pool:
+            self.downloads = DownloadWindow(self, pool)
             try:
-                self.evict(ident, active)
-            except (RuntimeError, subprocess.SubprocessError) as error:
-                self.j["failures"][ident] = {"stage": "removeDownload", "reason": str(error)}
-                self.save()
-                raise
+                self.process_queue(quality_scope)
+            finally:
+                self.downloads.cancel.set()
 
-    def run(self):
+    def process_queue(self, quality_scope):
         active = self.j["active"]
+        resume_batch = []
         if active:
-            cleanup = [
-                ident for ident, failure in self.j["failures"].items()
-                if ident in self.j["owned"] and failure.get("stage") in ("removeDownload", "waitingForUnlock")
-            ]
-            if cleanup:
-                members = self.music("members", **active)
-                self.finish_cleanup([i for i in cleanup if i in members and self.library.verify(i)], active)
-            self.dispose_list()
+            self.music("stop", **active)
+            members = self.music("members", **active)
+            # Older journals only have the pending order. A partially filled or changed list is rebuilt.
+            expected = active.get("order", self.j["pending"][:len(members)])
+            if (active["pid"] and members and len(members) <= self.batch and members == expected
+                and all(i in self.ids or i in self.j["owned"] for i in members)):
+                resume_batch = members
+            else:
+                self.dispose_list()
         waiting = list(dict.fromkeys(self.j["pending"] + self.ids + list(self.j["owned"])))
         pending = deque(
             i
             for i in waiting
             if (i in self.ids or i in self.j["owned"])
-            and (i in self.j["owned"] or not self.library.verify(i))
+            and (i in self.j["owned"] or not self.library.verify(i, rebuild=True))
         )
-        if pending and self.music("state") == "playing":
+        if (pending or resume_batch) and self.music("state") == "playing":
             raise RuntimeError(
                 "Pause or stop the current Music playback before starting a managed playlist"
             )
-        while pending:
-            free = self.batch - len(self.j["owned"])
-            if free <= 0:
-                # Finish already-held downloads before admitting another batch.
-                ids = [i for i in pending if i in self.j["owned"]][: self.batch]
-                if not ids:
-                    break
-                for i in ids:
-                    pending.remove(i)
-            else:
-                ids = [pending.popleft() for _ in range(min(free, len(pending)))]
-            self.j["pending"] = ids + list(pending)
-            self.save()
-            self.last_error.clear()
-            self.run_batch(ids)
-            for i in ids:
-                if i in self.j["failures"] and self.tries.get(i, 0) < 3:
-                    pending.append(i)
-            self.j["pending"] = list(pending)
-            self.save()
+        with quality_scope(bool(pending)):
+            self.process_batches(pending, resume_batch)
         missing = [i for i in self.ids if not self.library.verify(i)]
         self.j["pending"] = list(dict.fromkeys(missing + list(self.j["owned"])))
         self.j["failures"] = {
@@ -717,8 +1081,72 @@ class Playlist:
         print(f"Verified {len(self.ids)} tracks. {self.path}", flush=True)
 
 
+    def process_batches(self, pending, resume_batch):
+        while pending or resume_batch:
+            free = self.batch - len(self.j["owned"])
+            reuse = None
+            if resume_batch:
+                ids, resume_batch = resume_batch, []
+                pending = deque(i for i in pending if i not in ids)
+                reuse = self.j["active"]
+            elif free <= 0:
+                # Finish already-held downloads before admitting another batch.
+                ids = [i for i in pending if i in self.j["owned"]][: self.batch]
+                if not ids:
+                    break
+                for i in ids:
+                    pending.remove(i)
+            else:
+                ids = [pending.popleft() for _ in range(min(self.batch, len(pending)))]
+            self.j["pending"] = ids + list(pending)
+            self.save()
+            self.last_error.clear()
+            deferred = self.run_batch(ids, list(islice(pending, self.batch)), reuse) or []
+            pending.extendleft(reversed(deferred))
+            for i in ids:
+                if i not in deferred and i in self.j["failures"] and self.tries.get(i, 0) < 3:
+                    pending.append(i)
+            self.j["pending"] = list(pending)
+            self.save()
+
+
+@contextmanager
+def download_quality(music, path, quality):
+    def restore():
+        change = json.loads(path.read_bytes())
+        current = music("downloadQuality")
+        if current == change["target"]:
+            music("downloadQuality", expected=current, target=change["previous"])
+            if music("downloadQuality") != change["previous"]:
+                raise RuntimeError("Music did not restore the previous download quality")
+        elif current != change["previous"]:
+            print("Music download quality was changed separately. Keeping the current setting.", flush=True)
+        path.unlink()
+
+    if path.exists():
+        restore()  # Recover a previous override under the same per-user Music lock.
+    if quality == "system":
+        yield
+        return
+    previous = music("downloadQuality")
+    target = {"enabled": previous["enabled"] or quality != "aac", "tier": quality}
+    if not previous["enabled"] and quality == "aac":
+        target = previous  # With lossless disabled, Music already downloads AAC.
+    if previous == target:
+        yield
+        return
+    atomic_json(path, {"previous": previous, "target": target})
+    try:
+        music("downloadQuality", expected=previous, target=target)
+        if music("downloadQuality") != target:
+            raise RuntimeError("Music did not apply the requested download quality")
+        yield
+    finally:
+        restore()
+
+
 def main(argv):
-    binary, output, device, mode, name, batch, script = argv
+    binary, output, device, mode, name, batch, quality, script = argv
     root = Path(output).resolve()
     music = Music(script)
     lockdir = Path.home() / "Library/Application Support/MusicCat"
@@ -737,10 +1165,11 @@ def main(argv):
             int(batch),
             music,
             library,
-            lambda active, t: capture(binary, root, device, mode, music, active, t),
+            lambda active, t: capture(binary, root, device, mode, music, active, t, controller.downloads.pump),
         )
         try:
-            controller.run()
+            controller.run(lambda needed: download_quality(
+                music, lockdir / "download-quality.json", quality if needed else "system"))
         finally:
             if controller.j["active"]:
                 unwinding = sys.exc_info()[0] is not None

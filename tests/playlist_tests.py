@@ -42,7 +42,7 @@ class FakeMusic:
         if action == "download":
             for i in args["ids"]:
                 asset = self.root / (i + ".m4p")
-                asset.write_bytes(b"test fixture")
+                asset.write_bytes(b"".join(struct.pack(">I4s", 9, t) + b"x" for t in (b"ftyp", b"moov", b"mdat")))
                 self.paths[i] = asset
             self.max_owned = max(self.max_owned, len(self.paths) - int("local" in self.paths))
         elif action == "status":
@@ -76,9 +76,16 @@ class CaptureLedger:
         self.done = set()
         self.calls = []
         self.fail = {}
+        self.local_errors = {}
 
-    def verify(self, ident):
+    def verify(self, ident, rebuild=False):
         return ident in self.done
+
+    def identify(self, ident, store, *, recorded=False):
+        return False
+
+    def refresh(self, force=False):
+        pass
 
     def record(self, _, track):
         ident = track["id"]
@@ -94,6 +101,9 @@ class PlaylistTests(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name).resolve()
+        poll = patch.object(p, "DOWNLOAD_POLL", 0.002)
+        poll.start()
+        self.addCleanup(poll.stop)
         self.music = FakeMusic(self.root)
         self.ledger = CaptureLedger()
         self.no_sleep = patch.object(p.time, "sleep")
@@ -115,7 +125,7 @@ class PlaylistTests(unittest.TestCase):
         )
 
     def test_order_retries_bounds_and_preexisting_downloads(self):
-        asset = self.root / "already.m4p"
+        asset = self.root / "already.wav"
         asset.write_bytes(b"old")
         self.music.paths["local"] = asset
         self.ledger.fail["a"] = 1
@@ -142,6 +152,100 @@ class PlaylistTests(unittest.TestCase):
         self.assertEqual(self.ledger.calls, ["a", "b"])
         self.assertEqual(self.music.removed, ["a", "b"])
         self.assertEqual(len(self.music.created), 2)
+
+    def test_prefetch_during_playback_across_buffers_and_release_before_next_recording(self):
+        starts, during = [], []
+        ids = ["a", "b", "c", "d", "e"]
+        c = self.controller(ids, 3)
+
+        def record(active, track):
+            ident = track["id"]
+            starts.append((ident, list(self.music.paths), list(self.music.removed)))
+            expected = ids[ids.index(ident):][:3]
+            self.fill_window(c, expected)
+            during.append(list(self.music.paths))
+            self.ledger.record(active, track)
+
+        c.record = record
+        c.run()
+        self.assertEqual(starts[0], ("a", ["a"], []))
+        self.assertEqual([s[2] for s in starts], [ids[:i] for i in range(len(ids))])
+        self.assertEqual(during, [ids[i:i+3] for i in range(len(ids))])
+        self.assertLessEqual(self.music.max_owned, 3)
+
+    def fill_window(self, controller, expected):
+        deadline = p.time.monotonic() + 2
+        while not all(i in controller.downloads.ready for i in expected):
+            self.assertLess(p.time.monotonic(), deadline)
+            controller.downloads.pump()
+            if controller.downloads.job:
+                p.wait([controller.downloads.job[2]], timeout=0.01)
+
+    def test_interrupt_after_native_removal_resumes_the_same_prefetched_batch(self):
+        ids = ["a", "b", "c", "d"]
+        c = self.controller(ids, 3)
+
+        def interrupted(action, **args):
+            result = self.music(action, **args)
+            if action == "evict" and args["id"] == "a":
+                raise KeyboardInterrupt()
+            return result
+
+        c.music = interrupted
+        def capture(active, track):
+            self.fill_window(c, ids[:3])
+            self.ledger.record(active, track)
+        c.record = capture
+        with self.assertRaises(KeyboardInterrupt):
+            c.run()
+        old_active = json.loads(c.path.read_bytes())["active"]
+        self.assertEqual(set(self.music.paths), {"b", "c"})
+        resumed = self.controller(ids, 3)
+        recorded = []
+
+        def record(active, track):
+            recorded.append((active["token"], track["id"]))
+            self.ledger.record(active, track)
+
+        resumed.record = record
+        resumed.run()
+        self.assertEqual(recorded[:2], [(old_active["token"], "b"), (old_active["token"], "c")])
+        self.assertEqual(self.ledger.calls, ids)
+        self.assertEqual(self.music.removed, ids)
+        self.assertEqual(len(self.music.created), 2)
+        self.assertEqual(resumed.j["owned"], {})
+
+    def test_batch_audit_requeues_artifact_damaged_after_early_eviction(self):
+        c = self.controller(["a", "b", "c"], 2)
+
+        def record(active, track):
+            if track["id"] == "b":
+                self.assertEqual(self.music.removed, ["a"])
+                self.ledger.done.remove("a")
+            self.ledger.record(active, track)
+
+        c.record = record
+        c.run()
+        self.assertEqual(self.ledger.calls, ["a", "b", "c", "a"])
+        self.assertEqual(self.music.removed, ["a", "b", "c", "a"])
+
+    def test_unknown_transfer_keeps_an_unnamed_error_ambiguous(self):
+        c = self.controller(["a", "b"], 2)
+        checks = []
+
+        def music(action, **args):
+            if action == "download" and args["ids"] == ["a"] and not c.tries.get("a"):
+                raise RuntimeError("Music did not confirm the download command")
+            if action == "downloadFailure":
+                checks.append((args["ids"], args["allowBlank"]))
+                return None
+            result = self.music(action, **args)
+            return {"watchErrors": True} if action == "download" else result
+
+        c.music = music
+        c.run()
+        self.assertIn((["b"], False), checks)
+        self.assertEqual(self.ledger.calls, ["b", "a"])
 
     def test_confirmed_remote_download_failure_retries_after_other_tracks(self):
         native = self.music
@@ -241,7 +345,7 @@ class PlaylistTests(unittest.TestCase):
         folder = album / "midi"
         folder.mkdir(parents=True)
         path = folder / "First.mid"
-        data = struct.pack(">4sIHHH4sI", b"MThd", 6, 0, 1, 96, b"MTrk", 4) + bytes.fromhex("00ff2f00")
+        data = struct.pack(">4sIHHH4sI", b"MThd", 6, 0, 1, 96, b"MTrk", 12) + bytes.fromhex("00903c4001803c0000ff2f00")
         path.write_bytes(data)
         files = {"midi": {"path": "midi/First.mid", "size": len(data), "sha256": p.sha256(path)}}
         doc = {
@@ -275,13 +379,172 @@ class PlaylistTests(unittest.TestCase):
         self.assertFalse(library.verify("other"))
         self.assertFalse(p.Library(self.root, "r", {"m4a", "flac"}).verify("abc"))
 
+    def test_transient_status_errors_and_stalled_aac_finish_without_resubmitting(self):
+        native, calls = self.music, []
+        polls = 0
+        data = b"".join(struct.pack(">I4s", 12, t) + b"data" for t in (b"ftyp", b"moov", b"mdat"))
+        def music(action, **args):
+            nonlocal polls
+            if action == "download":
+                calls.extend(args["ids"])
+                result = native(action, **args)
+                self.music.paths["a"].write_bytes(data[:-3])
+                return result
+            if action == "status" and calls:
+                polls += 1
+                if polls in (1, 3):
+                    raise RuntimeError("temporary network timeout")
+                if polls == 7:
+                    self.music.paths["a"].write_bytes(data)
+            return native(action, **args)
+        c = self.controller(["a"], 1)
+        c.music = music
+        def record(active, track):
+            self.assertEqual(Path(track["path"]).read_bytes(), data)
+            self.ledger.record(active, track)
+        c.record = record
+        c.run()
+        self.assertEqual(calls, ["a"])
+        self.assertEqual(self.ledger.calls, ["a"])
+        self.assertEqual(self.music.removed, ["a"])
+
+    def test_resume_native_transfer_that_finishes_while_controller_is_stopped(self):
+        c = self.controller(["a"], 1)
+        captured = self.ledger.calls
+        def interrupted(action, **args):
+            result = self.music(action, **args)
+            if action == "download":
+                raise KeyboardInterrupt()
+            return result
+        c.music = interrupted
+        with self.assertRaises(KeyboardInterrupt):
+            c.run()
+        self.assertFalse(captured)
+        self.assertIn("a", json.loads(c.path.read_bytes())["owned"])
+        resumed = self.controller(["a"], 1)
+        def no_request(action, **args):
+            self.assertNotEqual(action, "download")
+            return self.music(action, **args)
+        resumed.music = no_request
+        resumed.run()
+        self.assertEqual(captured, ["a"])
+        self.assertEqual(self.music.removed, ["a"])
+
+    def test_quality_override_restores_on_interrupt_and_recovers_a_previous_run(self):
+        before = {"enabled": True, "tier": "hi-res"}
+        aac = {"enabled": True, "tier": "aac"}
+        state, writes = before, []
+        def music(action, **args):
+            nonlocal state
+            self.assertEqual(action, "downloadQuality")
+            if "target" in args:
+                self.assertEqual(state, args["expected"])
+                state = args["target"]
+                writes.append(state)
+            return state
+        path = self.root / "download-quality.json"
+        with self.assertRaises(KeyboardInterrupt), p.download_quality(music, path, "aac"):
+            self.assertEqual(state, aac)
+            self.assertTrue(path.is_file())
+            raise KeyboardInterrupt()
+        self.assertEqual(writes, [aac, before])
+        self.assertFalse(path.exists())
+        p.atomic_json(path, {"previous": before, "target": aac})
+        state = aac
+        with p.download_quality(music, path, "system"):
+            self.assertEqual(state, before)
+        with p.download_quality(music, path, "aac"):
+            state = {"enabled": True, "tier": "lossless"}
+        self.assertEqual(state["tier"], "lossless")
+        self.assertFalse(path.exists())
+
+    def test_catalog_metadata_and_cross_mode_reuse_with_midi_folder_cover(self):
+        def box(tag, data):
+            return struct.pack(">I4s", len(data)+8, tag) + data
+        cnid = 1452360001
+        payload = box(b"data",struct.pack(">III",21,0,cnid))
+        for tag in [b"cnID", b"ilst", b"meta", b"udta", b"moov"]:
+            payload = box(tag, (b"\x00"*4 if tag==b"meta" else b"")+payload)
+        asset = self.root / "song.m4p"
+        data = box(b"ftyp",b"M4A ")+box(b"mdat",b"fixture")+payload
+        asset.write_bytes(data)
+        track = {"path": str(asset), "cloud":"subscription", "kind":"fileTrack"}
+        self.assertEqual(p.catalog_song_id(track), str(cnid))
+        self.assertIsNotNone(p.download_signature(track))
+        asset.write_bytes(data[:-2])
+        self.assertIsNone(p.catalog_song_id(track))
+        self.assertIsNone(p.download_signature(track))
+        package = self.root / "song.movpkg"
+        package.mkdir()
+        (package / "boot.xml").write_text(f"P123_A{cnid}_audio_alac")
+        self.assertEqual(p.catalog_song_id({**track, "path":str(package)}), str(cnid))
+        (package / "boot.xml").write_text(f"P123_A{cnid}_audio P123_A987_audio")
+        self.assertIsNone(p.catalog_song_id({**track, "path":str(package)}))
+
+        album = self.root / "Mcat Library" / "Album"
+        (album / "midi").mkdir(parents=True)
+        midi = album / "midi" / "First.mid"
+        midi.write_bytes(struct.pack(">4sIHHH4sI",b"MThd",6,0,1,96,b"MTrk",12)+bytes.fromhex("00903c4001803c0000ff2f00"))
+        cover = album / "Cover.jpg"
+        cover.write_bytes(bytes.fromhex("ffd8ffe0ffd9"))
+        files = {k: {"path":str(q.relative_to(album)), "size":q.stat().st_size,"sha256":p.sha256(q)}
+                 for k,q in (("midi",midi),("cover",cover))}
+        p.atomic_json(album / "album.json", {"schema":1,"tracks":{"original":{
+            "metadata":{"name":"First"}, "takes":[{"mode":"r","artworkExpected":True,"files":files}]}}})
+        library = p.Library(self.root,"m",{"midi"})
+        self.assertTrue(library.verify("original"))
+        self.assertEqual((midi.parent / "Cover.jpg").read_bytes(), cover.read_bytes())
+        self.assertTrue(library.identify("original", str(cnid), recorded=True))
+        self.assertFalse(library.identify("other", "999"))
+        self.assertTrue(library.identify("reimported", str(cnid)))
+        self.assertTrue(library.verify("reimported"))
+        self.assertEqual(len(json.loads((album/"album.json").read_text())["tracks"]["original"]["takes"]),1)
+        midi.write_bytes(b"damaged")
+        self.assertFalse(library.verify("original"))
+        self.assertFalse(library.verify("reimported"))
+
+    def test_failed_local_rebuild_keeps_recording_pending_without_redownloading(self):
+        c = self.controller(["a", "b"], 2)
+        self.ledger.local_errors["a"] = "local MIDI conversion failed"
+        with self.assertRaisesRegex(RuntimeError, "1 tracks still pending"):
+            c.run()
+        self.assertEqual(self.ledger.calls, ["b"])
+        self.assertEqual(self.music.removed, ["b"])
+        self.assertEqual(c.j["pending"], ["a"])
+        self.assertIn("local MIDI", c.j["failures"]["a"]["reason"])
+
+    def test_replacement_at_the_same_download_path_is_preserved(self):
+        c = self.controller(["a"], 1)
+        def record(active, track):
+            self.ledger.record(active, track)
+            path = Path(track["path"])
+            path.rename(path.with_suffix(".previous"))
+            path.write_bytes(b"a different local file")
+        c.record = record
+        with self.assertRaisesRegex(RuntimeError, "file was replaced"):
+            c.run()
+        self.assertEqual(self.music.paths["a"].read_bytes(), b"a different local file")
+        self.assertFalse(self.music.removed)
+
+    def test_current_album_and_mirror_preserve_distinct_recordings(self):
+        folder = self.root / "Mcat Library" / "Album"
+        visible, mirror = folder / "album.json", self.root / ".mcat-index" / "Album.json"
+        old = {"metadata": {"name": "old"}, "takes": []}
+        updated = {"metadata": {"name": "current"}, "takes": []}
+        p.atomic_json(mirror, {"schema": 1, "album": "Album", "tracks": {"shared": old, "onlyBackup": old}})
+        p.atomic_json(visible, {"schema": 1, "album": "Album", "tracks": {"shared": updated, "onlyAlbum": updated}})
+        tracks = p.album_index(mirror, visible)["tracks"]
+        self.assertEqual(set(tracks), {"shared", "onlyBackup", "onlyAlbum"})
+        self.assertEqual(tracks["shared"]["metadata"]["name"], "current")
+
     def test_midi_events_and_running_status(self):
         valid = bytes.fromhex("00 90 3c 40 81 00 3c 00 00 ff 2f 00")
-        self.assertTrue(p.midi_track_ok(valid))
+        self.assertEqual(p.midi_note_count(valid), 1)
+        self.assertEqual(p.midi_note_count(bytes.fromhex("00ff2f00")), 0)
         for broken in ("00 3c 40", "00 90 3c", "00 ff 01 20 41", "00 ff 2f 00 00", "00 f0 01 7f"):
-            self.assertFalse(p.midi_track_ok(bytes.fromhex(broken)))
+            self.assertIsNone(p.midi_note_count(bytes.fromhex(broken)))
         with self.assertRaises(ValueError):
-            p.midi_track_ok(bytes.fromhex("ff ff ff ff 01"))
+            p.midi_note_count(bytes.fromhex("ff ff ff ff 01"))
 
     def test_download_package_must_have_a_finished_media_stream(self):
         pkg = self.root / "Song.movpkg"

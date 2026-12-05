@@ -9,6 +9,7 @@
 #include <exception>
 #include <getopt.h>
 #include <iostream>
+#include <sysexits.h>
 #include <optional>
 #include <string>
 
@@ -24,6 +25,7 @@ struct CliOptions {
     std::optional<std::string> value;
     std::optional<std::string> playlist;
     std::optional<int> batch_size;
+    std::optional<std::string> quality;
 };
 
 int positive_number(std::string_view input) {
@@ -56,8 +58,8 @@ int cli_entry(int argc, char* argv[]) {
         std::signal(SIGPIPE, SIG_IGN);
         musiccat::Config config{argv[5], argv[6], mode == "m" ? musiccat::RecordingMode::midi_only : musiccat::RecordingMode::archive};
         musiccat::Logger logger(musiccat::log_path());
-        musiccat::run_service(config, logger, true, std::string(id), fd, argc == 8 ? argv[7] : "");
-        return EXIT_SUCCESS;
+        return musiccat::run_service(config, logger, true, std::string(id), fd, argc == 8 ? argv[7] : "")
+            ? EXIT_SUCCESS : EX_TEMPFAIL;
     }
 
     // Compatibility with the original command-shaped interface.
@@ -71,14 +73,16 @@ int cli_entry(int argc, char* argv[]) {
     }
 
     if (options.action == Action::none) {
-        enum LongOnly { help_zh = 1000, help_ja, list_devices, record_once, models, playlist, batch_size };
+        enum LongOnly { help_zh = 1000, help_ja, list_devices, record_once, models, playlist, batch_size, quality };
         static const option long_options[] = {
             {"help", no_argument, nullptr, 'h'},
             {"version", no_argument, nullptr, 'v'},
             {"record", no_argument, nullptr, 'r'},
             {"midi-only", no_argument, nullptr, 'm'},
             {"playlist", required_argument, nullptr, playlist},
+            {"buffer-size", required_argument, nullptr, batch_size},
             {"batch-size", required_argument, nullptr, batch_size},
+            {"download-quality", required_argument, nullptr, quality},
             {"record-once", no_argument, nullptr, record_once},
             {"output", required_argument, nullptr, 'o'},
             {"device", required_argument, nullptr, 'd'},
@@ -102,8 +106,15 @@ int cli_entry(int argc, char* argv[]) {
                     options.playlist = optarg;
                     continue;
                 case batch_size:
-                    if (options.batch_size) throw std::runtime_error("duplicate --batch-size");
+                    if (options.batch_size) throw std::runtime_error("duplicate buffer size");
                     options.batch_size = positive_number(optarg);
+                    continue;
+                case quality:
+                    if (options.quality) throw std::runtime_error("duplicate --download-quality");
+                    options.quality = optarg;
+                    if (*options.quality != "system" && *options.quality != "aac" &&
+                        *options.quality != "lossless" && *options.quality != "hi-res")
+                        throw std::runtime_error("--download-quality expects system, aac, lossless or hi-res");
                     continue;
                 case 'h': selected = select_action(options, Action::help); break;
                 case 'v': selected = select_action(options, Action::version); break;
@@ -132,7 +143,8 @@ int cli_entry(int argc, char* argv[]) {
         if (recording && !options.playlist && optind + 1 == argc) options.playlist = argv[optind++];
         if (options.playlist && (!recording || options.playlist->empty()))
             throw std::runtime_error("--playlist requires -m or -r and a playlist name");
-        if (options.batch_size && !options.playlist) throw std::runtime_error("--batch-size requires a playlist");
+        if ((options.batch_size || options.quality) && !options.playlist)
+            throw std::runtime_error("download options require a playlist");
         if (optind != argc) {
             std::cerr << "mcat: unexpected positional argument: " << argv[optind] << '\n';
             return EXIT_FAILURE;
@@ -167,7 +179,7 @@ int cli_entry(int argc, char* argv[]) {
             config.mode = musiccat::RecordingMode::midi_only;
             [[fallthrough]];
         case Action::record:
-            if (options.playlist) musiccat::run_playlist(config, logger, *options.playlist, options.batch_size.value_or(3));
+            if (options.playlist) musiccat::run_playlist(config, logger, *options.playlist, options.batch_size.value_or(3), options.quality.value_or("system"));
             else musiccat::run_service(config, logger, false);
             break;
         case Action::record_once:

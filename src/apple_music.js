@@ -121,8 +121,13 @@ function run(argv) {
         }
         return result;
     }
+    function downloadScope() {
+        if (args.token) return owned(false);
+        if (!args.source || args.ids.length !== 1) throw Error("a source playlist and one track are required");
+        return byID(music.playlists, args.source);
+    }
     function downloadFailure() {
-        const buffer = owned(false), app = Application("System Events").applicationProcesses.byName("Music");
+        const buffer = downloadScope(), app = Application("System Events").applicationProcesses.byName("Music");
         const pending = dialogs(app);
         if (pending.length !== 1) return null;
         const dialog = pending[0], buttons = dialog.buttons();
@@ -132,14 +137,92 @@ function run(argv) {
         const templates = ["There was a problem downloading “%”.", "下载“%”时发生了问题。",
                            "下載「%」時發生問題。", "“%”のダウンロード中に問題が起きました。"];
         const matches = name => templates.some(t => texts[0].startsWith(t.replace("%", () => name)));
-        const emptyName = args.ids.length === 1 && matches("") && /[（(]8363[）)]/.test(texts[0]);
-        const failed = args.ids.filter(id => matches(byID(buffer.tracks, id).name()) || emptyName);
+        const emptyName = args.allowBlank !== false && args.ids.length === 1 && matches("") && /[（(]8363[）)]/.test(texts[0]);
+        const failed = args.ids.filter(id => matches(byID(buffer.tracks, id, true).name()) || emptyName);
         if (failed.length !== 1) return null;
         // An informational receipt can release a reservation only while that exact track is still remote.
         const status = trackStatus(failed[0]);
         if (status.path || !["sharedTrack", "URLTrack", "urlTrack"].includes(status.kind)) return null;
         if (app.frontmost() && buttons[0].enabled()) buttons[0].click();
         return {id: failed[0], reason: texts.join(" ")};
+    }
+    function downloadQuality() {
+        const se = Application("System Events"), app = se.applicationProcesses.byName("Music");
+        const playback = ["Playback", "播放", "再生"];
+        const general = ["General", "通用", "一般"];
+        function settings() {
+            return app.windows().find(w => {
+                try {
+                    if (!w.toolbars.length || w.subrole() !== "AXDialog") return false;
+                    const names = w.toolbars[0].buttons.name();
+                    return names.some(n => playback.includes(n)) && names.some(n => general.includes(n));
+                } catch (error) {
+                    if (![-1719, -1728].includes(error.errorNumber)) throw error;
+                    return false; // The preferences window is opening or closing.
+                }
+            });
+        }
+        function tier(label) {
+            if (/AAC/i.test(label)) return "aac";
+            if (/ALAC/i.test(label)) return /192/.test(label) ? "hi-res" : "lossless";
+            return null;
+        }
+        function controls() {
+            const win = settings(), group = win.groups[0], items = group.uiElements();
+            const check = group.checkboxes().find(b =>
+                ["Enable Lossless Audio Checkbox", "Enable Losless Audio Checkbox"].includes(
+                    b.attributes.byName("AXIdentifier").value()));
+            const buttons = items.filter((b, i) => i && b.role() === "AXPopUpButton" &&
+                items[i-1].role() === "AXStaticText" &&
+                /^(downloads?|下载|下載|ダウンロード)\s*[:：]?$/i.test(items[i-1].value()) && tier(b.value()));
+            if (!check || buttons.length !== 1) throw Error("cannot identify the Music download audio settings");
+            return {check: check, button: buttons[0], group: group};
+        }
+        function value(c) { return {enabled: Boolean(c.check.value()), tier: tier(c.button.value())}; }
+        function same(a, b) { return a.enabled === b.enabled && a.tier === b.tier; }
+        function close(names) {
+            const buttons = settings().groups[0].buttons().filter(b => names.includes(b.name()));
+            if (buttons.length !== 1 || !app.frontmost()) throw Error("cannot close Music playback settings");
+            buttons[0].click();
+            for (let i=0; i<20 && settings(); ++i) delay(0.1);
+            if (settings()) throw Error("Music playback settings are still open");
+        }
+        if (settings() || dialogs(app).length) throw Error("close the open Music settings or dialog first");
+        music.activate();
+        se.keystroke(",", {using: "command down"});
+        for (let i=0; i<20 && !settings(); ++i) delay(0.1);
+        if (!settings()) throw Error("could not open Music settings");
+        let applied = false;
+        try {
+            const win = settings();
+            if (!playback.includes(win.name())) {
+                win.toolbars[0].buttons().find(b => playback.includes(b.name())).click();
+                delay(0.15);
+            }
+            delay(0.25);
+            let c = controls(), current = value(c);
+            if (!args.target || same(current, args.target)) return current;
+            if (!args.expected || !same(current, args.expected)) throw Error("Music download preference changed");
+            const target = args.target;
+            if (!["aac","lossless","hi-res"].includes(target.tier) || typeof target.enabled !== "boolean")
+                throw Error("invalid Music download quality");
+            if (!current.enabled && (target.enabled || current.tier !== target.tier)) {
+                c.check.click(); delay(0.2); c = controls();
+            }
+            if (value(c).tier !== target.tier) {
+                c.button.click(); delay(0.12);
+                const choices = c.button.menus[0].menuItems().filter(item => tier(item.name()) === target.tier);
+                if (choices.length !== 1) throw Error("Music does not offer the requested download quality");
+                choices[0].click(); delay(0.18); c = controls();
+            }
+            if (value(c).enabled !== target.enabled) { c.check.click(); delay(0.12); c = controls(); }
+            if (!same(value(c), target)) throw Error("Music did not select the requested download quality");
+            close(["OK","好","確定"]); applied = true;
+            return target;
+        } finally {
+            if (!applied && settings() && !settings().sheets.length && !dialogs(app).some(w => w.name() !== settings().name()))
+                close(["Cancel","取消","キャンセル"]);
+        }
     }
     function removeDownload() {
         const buffer = owned(false), track = byID(buffer.tracks, args.id);
@@ -169,17 +252,32 @@ function run(argv) {
         const bars = app.menuBars[0].menuBarItems().filter(x => songNames.includes(x.name()));
         if (bars.length !== 1) throw Error("cannot identify the Music Song menu");
         const bar = bars[0];
-        bar.click();
-        try {
-            const items = bar.menus[0].menuItems().filter(x => removeNames.includes(x.name()));
-            if (items.length !== 1 || !items[0].enabled() || !app.frontmost())
-                throw Error("Remove Download is unavailable for this track");
-            items[0].click();
-        } catch (error) {
-            // NSMenu can still be tracking while AXSelected is false.
-            if (app.frontmost() && !dialogs(app).length) se.keyCode(53); // Escape from the menu we just opened.
-            throw error;
+        let requested = false;
+        for (let attempt = 0; attempt < 3 && !requested; ++attempt) {
+            if (attempt) {
+                music.activate();
+                music.reveal(track);
+            }
+            delay(0.2);
+            checkSelection();
+            const pending = dialogs(app);
+            if (pending.length) blocked(pending[0]);
+            bar.click();
+            try {
+                for (let poll = 0; poll < 4 && app.frontmost(); ++poll) {
+                    const items = bar.menus[0].menuItems().filter(x => removeNames.includes(x.name()));
+                    if (items.length === 1 && items[0].enabled()) {
+                        requested = true; // Never repeat a click whose outcome is uncertain.
+                        items[0].click();
+                        break;
+                    }
+                    delay(0.12);
+                }
+            } finally {
+                if (!requested && app.frontmost() && !dialogs(app).length) se.keyCode(53);
+            }
         }
+        if (!requested) throw Error("Remove Download is unavailable for this track");
         // Only handle a confirmation opened by the verified Remove Download command above.
         for (let i = 0; i < 20; ++i) {
             delay(0.15);
@@ -222,6 +320,7 @@ function run(argv) {
             result = {pid: p.persistentID(), ids: ids}; break;
         }
         case "state": result = music.playerState(); break;
+        case "downloadQuality": result = downloadQuality(); break;
         case "status": result = trackStatus(args.id); break;
         case "metadata": result = metadata(); break;
         case "catalogArtwork": result = catalogArtwork(argv[2]); break;
@@ -241,19 +340,17 @@ function run(argv) {
             result = p.tracks.persistentID(); break;
         }
         case "download": {
-            const p = owned(false);
-            const members = p.tracks.persistentID();
-            const tracks = args.ids.map(id => byID(p.tracks, id));
+            const p = downloadScope();
+            const tracks = args.ids.map(id => byID(p.tracks, id, true));
             if (!tracks.length || new Set(args.ids).size !== tracks.length)
                 throw Error("invalid download selection");
+            if (tracks.length === 1 && tracks[0].class() === "fileTrack") {
+                result = {alreadyLocal: true}; break;
+            }
             let watchErrors = false;
             try { watchErrors = !dialogs(Application("System Events").applicationProcesses.byName("Music")).length; }
             catch (_) { /* Download state can also be checked without Accessibility. */ }
-            if (members.length === tracks.length && members.every((id, i) => id === args.ids[i])) {
-                music.download(p);
-            } else {
-                for (const track of tracks) music.download(track);
-            }
+            for (const track of tracks) music.download(track);
             result = {watchErrors: watchErrors}; break;
         }
         case "downloadFailure": result = downloadFailure(); break;
@@ -268,9 +365,11 @@ function run(argv) {
             if (args.id) byID(p.tracks, args.id);
             const bufferID = p.persistentID();
             // Music can briefly report "stopped" between a finished track and its first recommendation.
-            const until = Date.now() + (args.naturalEnd ? 2200 : 0);
+            const until = Date.now() + (args.naturalEnd ? 5200 : 0);
+            let sawStop = args.observedStop === true && args.naturalEnd;
             do {
                 if (music.playerState() === "stopped") {
+                    sawStop = true;
                     if (Date.now() < until) delay(0.15);
                     continue;
                 }
@@ -285,14 +384,20 @@ function run(argv) {
                             music.stop();
                         } else if (args.naturalEnd && (!args.successor || args.successor === id) &&
                             /^[0-9a-f]{16}$/i.test(id) && current.class().toLowerCase() === "urltrack" &&
-                            music.playerPosition() <= 3) {
+                            (args.successor === id || sawStop || music.playerPosition() <= 3)) {
+                            // AutoPlay can start in the middle of the recommendation. An exact successor
+                            // from the worker, or a stopped-to-URL transition observed here, identifies it.
+                            // Recheck both the queue and the exact item before stopping it.
+                            let playlistID = null;
+                            try { playlistID = music.currentPlaylist.persistentID(); } catch (_) {}
+                            if (playlistID || music.currentTrack().persistentID() !== id) { delay(0.1); continue; }
                             music.stop();
                             result = "autoplay";
-                        } else break;
+                        } else if (!args.naturalEnd) break;
                     } catch (error) {
                         if (error.errorNumber !== -1728) throw error; // Track disappeared between Apple events.
                     }
-                } else break;
+                } else if (!args.naturalEnd) break;
                 if (Date.now() < until) delay(0.15);
             } while (Date.now() < until);
             break;

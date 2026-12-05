@@ -10,7 +10,7 @@ function run(argv) {
 
     function check(label, options, expectedClicks, expectError) {
         const path = options.path || "/test/music.movpkg", clicks = [];
-        let requested = false, polls = 0;
+        let requested = false, polls = 0, enableChecks = 0;
         const track = {class: () => "fileTrack", persistentID: () => id, location: () => path,
             cloudStatus: () => options.cloud || "subscription"};
         const buffer = {description: () => "MusicCat " + token, persistentID: () => pid,
@@ -18,7 +18,8 @@ function run(argv) {
         const music = {libraryPlaylists: [{}], userPlaylists: {whose: () => () => [buffer]},
             activate() {}, reveal() {}, browserWindows: [{view: {persistentID: () => pid}}],
             selection: () => requested && options.selectionChanged ? [] : [track]};
-        const button = name => ({name: () => name, enabled: () => name !== options.disabled,
+        const button = name => ({name: () => name, enabled: () => name !== options.disabled &&
+            (name !== command || ++enableChecks > (options.enableAfter || 0)),
             click: () => { clicks.push(name); if (name === command) requested = true; }});
         const alert = {subrole: () => "AXDialog", staticTexts: {value: () => [options.title || title]},
             buttons: () => (options.buttons || original).map(button)};
@@ -42,6 +43,7 @@ function run(argv) {
     }
     check("subscription file dialog", {delay: 3}, [command, "删除文件"], false);
     check("download sheet", {sheet: true, buttons: [command, "取消"]}, [command, command], false);
+    check("selection menu enables on a later attempt", {enableAfter: 5, noDialog: true}, [command], false);
     check("no confirmation", {noDialog: true}, [command], false);
     check("pre-existing confirmation", {existing: true}, [], true);
     check("unavailable menu action", {disabled: command}, [], true);
@@ -56,7 +58,7 @@ function run(argv) {
     function checkBoundary(label, options, expectedStops) {
         const next = "ABCDEF0123456789";
         let time = 0, stops = 0;
-        const track = {persistentID: () => next, class: () => "urlTrack"};
+        const track = {persistentID: () => next, class: () => time < (options.classReady || 0) ? "sharedTrack" : "urlTrack"};
         const buffer = {description: () => "MusicCat " + token, persistentID: () => pid,
             tracks: {whose: () => () => [track]}};
         const music = {libraryPlaylists: [{}], userPlaylists: {whose: () => () => [buffer]},
@@ -73,6 +75,12 @@ function run(argv) {
     checkBoundary("known recommendation at the boundary", {successor: "ABCDEF0123456789"}, 1);
     checkBoundary("Music reports stopped before switching", {startsAt: 450}, 1);
     checkBoundary("Music briefly has no current track", {missingUntil: 450}, 1);
+    checkBoundary("late recommendation", {startsAt: 3250}, 1);
+    checkBoundary("temporary class during transition", {classReady: 450}, 1);
+    checkBoundary("known successor delayed by Apple events", {successor: "ABCDEF0123456789", position: 6}, 1);
+    checkBoundary("native AutoPlay starts mid-song", {successor: "ABCDEF0123456789", position: 27}, 1);
+    checkBoundary("observed stop followed by a mid-song recommendation", {startsAt: 300, position: 20}, 1);
+    checkBoundary("worker saw the stop before a mid-song recommendation", {observedStop: true, position: 15}, 1);
     checkBoundary("other playlist", {list: "AAAAAAAAAAAAAAAA"}, 0);
     checkBoundary("different observed successor", {successor: "AAAAAAAAAAAAAAAA"}, 0);
     checkBoundary("already active playback", {position: 20}, 0);

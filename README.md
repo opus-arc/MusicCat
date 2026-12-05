@@ -14,21 +14,31 @@ deterministic state machine.
 
 Pass the exact name of an existing playlist in the Mac Music app.
 
-    mcat -m --playlist "Piano practice" --batch-size 1
-    mcat -r --playlist "Piano practice"
+    mcat -m --playlist "Piano practice" --buffer-size 2 --download-quality aac
+    mcat -r --playlist "Piano practice" --buffer-size 3
 
-The short form `mcat -m "Piano practice"` also works. The default batch size is
-three tracks. A size of one releases each new download before fetching the next
-track. Start with Music stopped or paused. With no playlist argument, both
-commands listen to playback as usual.
+The short form `mcat -m "Piano practice"` also works. Start with Music stopped
+or paused. Without a playlist, both commands listen to playback as usual.
 
-MusicCat freezes the order returned by Music and creates a temporary playlist
-for each batch. It checks the downloaded assets on disk, arms CoreAudio, then
-plays each identified track once. The next track starts after processing
-finishes. If Music starts an AutoPlay recommendation at a track boundary,
-mcat checks the player and stops it. Repeated occurrences of a persistent
-track ID share one verified recording. Distinct playlists with the same name
-must be given unique names.
+`--buffer-size N` caps the number of tracks held for the run, including the
+current track and pending downloads. It defaults to 3. The older spelling
+`--batch-size` is accepted. The first track starts once its local asset is
+complete. While it plays and transcribes, mcat asks Music to download later
+tracks in order, one transfer at a time. A size of 1 disables lookahead.
+A size of 2 allows the next track to download during the current recording.
+
+MusicCat takes the source order from Music and creates temporary playback
+playlists. Each verified recording frees its download before the next recording
+starts. Prefetch can span two temporary playlists. MusicCat stops AutoPlay at
+track boundaries and audits all the files again at the end of each group.
+Use distinct names for playlists you want to select.
+
+`--download-quality` accepts `system` (the default), `aac` (High Quality,
+AAC 256 kbps), `lossless` (ALAC up to 24-bit/48 kHz), or `hi-res` (ALAC up to
+24-bit/192 kHz). The source determines the available resolution. An explicit
+tier uses Music’s Playback settings for new downloads, then restores the
+previous setting. Restoration is journaled for interrupted runs. Previously
+downloaded tracks play at their existing quality.
 
 Each album has an `album.json` in both recording modes, including ordinary
 listening sessions. It contains the available album and track tags, per-disc
@@ -42,13 +52,21 @@ by matching the package asset ID, album, title, track and disc numbers, and
 duration. It tries the Mac region, US and Japan storefronts. Set
 `MUSICCAT_STOREFRONT` to another two-letter country code when needed.
 
-After each batch, MIDI mode checks the MIDI and available cover. Archive mode
+MIDI mode checks the MIDI and available cover. Archive mode
 checks FLAC, M4A, available artwork and the transcription stages enabled on this
-Mac. MusicCat verifies checksums and file formats. It can recover renamed or
+Mac. MusicCat verifies checksums and file formats. If SoX reports discarded input
+samples, the playlist retries that recording before releasing its download. It can recover renamed or
 misfiled outputs with matching bytes from elsewhere in Mcat Library. It keeps
-conflicting files and publishes a recovered copy. When a recording cannot be
+conflicting files and publishes a recovered copy. An intact, indexed FLAC can
+regenerate a missing MIDI or M4A locally. A valid MIDI can regenerate the score.
+The repaired files are checked and their source hashes are saved. When a recording cannot be
 recovered, its ID and failure reason are recorded and it goes to the retry
-queue. Legacy recordings without a verifiable ID and checksum are preserved.
+queue. Every run consults the configured Mcat Library, even when its queue
+journal is missing. Repeated persistent IDs share a recording across playlists.
+A validated archive MIDI also satisfies MIDI-only mode. Managed downloads
+supply an exact catalog song ID when Music exposes one in its package or MP4
+metadata, allowing a reimported ID to reuse the same validated take. Legacy
+files without a verifiable identity and checksum are preserved.
 
 Only downloads acquired for this run or a resumed run are eligible for removal.
 MusicCat selects the exact track in its temporary playlist, uses Music's
@@ -70,10 +88,12 @@ The progress journal is under `<output>/.mcat-queues/`. Run the same command
 to resume after interruption or a cleanup failure. If Music reports a download
 error for an identifiable request and the track is still remote, its ID goes
 to the end of the queue and frees its download slot. A downloaded asset or
-an unconfirmed transfer keeps its slot. With a batch size of one, mcat can
-also attribute Music's error 8363 when the dialog omits the filename. An
-unnamed error from several simultaneous requests keeps their slots pending.
-When all slots are occupied, held tracks
+an unconfirmed transfer keeps its slot. An unnamed Music error 8363 can be
+attributed when only one request could have caused it. On restart mcat checks
+local assets and waits briefly for a previously submitted transfer before
+requesting it again. A partial package or an incomplete protected MP4 stays
+pending until its media is complete and its size has stabilized. Music manages
+the network transfer. When all slots are occupied, held tracks
 are retried before starting more downloads. After three unsuccessful attempts
 in a run, remaining IDs stay in the journal and mcat exits with an error.
 

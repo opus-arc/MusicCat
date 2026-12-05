@@ -77,7 +77,41 @@ std::string digest_file(const fs::path& file) {
 NSDictionary* load_index(const fs::path& path) {
     NSDictionary* doc = parse([NSData dataWithContentsOfFile:ns(path.string())]);
     if (![doc[@"schema"] isEqual:@1] || ![doc[@"tracks"] isKindOfClass:NSDictionary.class]) return nil;
+    for (NSDictionary* track in [doc[@"tracks"] allValues]) {
+        if (![track isKindOfClass:NSDictionary.class] ||
+            ![track[@"metadata"] isKindOfClass:NSDictionary.class] ||
+            (track[@"takes"] && ![track[@"takes"] isKindOfClass:NSArray.class]) ||
+            (track[@"alternatePersistentIDs"] && ![track[@"alternatePersistentIDs"] isKindOfClass:NSArray.class]))
+            return nil;
+    }
     return doc;
+}
+
+NSDictionary* current_index(const fs::path& visible, const fs::path& mirror) {
+    NSDictionary* current = load_index(visible);
+    NSDictionary* backup = load_index(mirror);
+    if (!current) return backup;
+    if (!backup || [current isEqual:backup] || ![current[@"album"] isEqual:backup[@"album"]]) return current;
+    NSMutableDictionary* merged = [current mutableCopy];
+    NSMutableDictionary* tracks = [current[@"tracks"] mutableCopy];
+    for (NSString* key in backup[@"tracks"]) {
+        NSDictionary* saved = backup[@"tracks"][key];
+        if (!tracks[key]) {
+            tracks[key] = saved;
+            continue;
+        }
+        NSMutableDictionary* track = [saved mutableCopy];
+        [track addEntriesFromDictionary:tracks[key]];
+        NSMutableOrderedSet* takes = [NSMutableOrderedSet orderedSetWithArray:saved[@"takes"] ? saved[@"takes"] : @[]];
+        [takes addObjectsFromArray:tracks[key][@"takes"] ? tracks[key][@"takes"] : @[]];
+        if (takes.count) track[@"takes"] = takes.array;
+        NSMutableOrderedSet* aliases = [NSMutableOrderedSet orderedSetWithArray:saved[@"alternatePersistentIDs"] ? saved[@"alternatePersistentIDs"] : @[]];
+        [aliases addObjectsFromArray:tracks[key][@"alternatePersistentIDs"] ? tracks[key][@"alternatePersistentIDs"] : @[]];
+        if (aliases.count) track[@"alternatePersistentIDs"] = aliases.array;
+        tracks[key] = track;
+    }
+    merged[@"tracks"] = tracks;
+    return merged;
 }
 
 void merge_track(NSMutableDictionary* tracks, NSString* key, NSDictionary* metadata) {
@@ -115,8 +149,7 @@ void save_album(const Config& config, const fs::path& album, const Metadata& m,
         const fs::path mirror = index / (album.filename().string() + ".json");
         const fs::path visible = album / "album.json";
         AlbumLock lock(index / (album.filename().string() + ".lock"));
-        NSDictionary* previous = load_index(mirror);
-        if (!previous) previous = load_index(visible);
+        NSDictionary* previous = current_index(visible, mirror);
         if (!previous && (fs::exists(visible) || fs::exists(mirror))) {
             // Preserve unreadable metadata before rebuilding it from this capture.
             for (const auto& path : {visible, mirror}) {

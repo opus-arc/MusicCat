@@ -144,6 +144,12 @@ int main() {
     const auto root = std::filesystem::temp_directory_path() /
         ("musiccat-processor-test-" + std::to_string(getpid()));
     std::filesystem::create_directories(root);
+    const auto diagnostics = root / "capture.sox.log";
+    require(musiccat::capture_input_issue(diagnostics).has_value(), "missing capture diagnostics are reported");
+    std::ofstream(diagnostics) << "sox WARN gain: clipped 1 sample\n";
+    require(!musiccat::capture_input_issue(diagnostics), "unrelated SoX warnings do not mark an input gap");
+    std::ofstream(diagnostics, std::ios::app) << "sox WARN coreaudio: coreaudio: unhandled buffer overrun.  Data discarded.\n";
+    require(musiccat::capture_input_issue(diagnostics).has_value(), "reject a capture with discarded input samples");
     const auto source = root / "downloaded-source.flac";
     const auto raw = root / "candidate.flac";
     const std::string generate_source =
@@ -158,6 +164,14 @@ int main() {
 
     musiccat::Logger logger(root / "test.log");
     musiccat::Config config{root / "output", "unused"};
+    const auto seeded_album = config.output / "Mcat Library" / "Synthetic Album";
+    const auto seeded_mirror = config.output / ".mcat-index" / "Synthetic Album.json";
+    std::filesystem::create_directories(seeded_album);
+    std::filesystem::create_directories(seeded_mirror.parent_path());
+    std::ofstream(seeded_album / "album.json")
+        << R"({"schema":1,"album":"Synthetic Album","tracks":{"visible-only":{"metadata":{"name":"First"}}}})";
+    std::ofstream(seeded_mirror)
+        << R"({"schema":1,"album":"Synthetic Album","tracks":{"mirror-only":{"metadata":{"name":"Second"}}}})";
     musiccat::Processor processor(config, logger);
     musiccat::ProcessingJob job;
     job.metadata.id = "synthetic-id";
@@ -181,6 +195,9 @@ int main() {
     job.disposition_reason = "test";
     processor.enqueue(std::move(job));
     processor.finish();
+    const auto merged = read_file(seeded_album / "album.json");
+    require(merged.find("visible-only") != std::string::npos && merged.find("mirror-only") != std::string::npos &&
+            merged == read_file(seeded_mirror), "publish both library and mirror recordings after a new capture");
 
     const auto album = config.output / "Mcat Library" / "Synthetic Album";
     require(std::filesystem::is_regular_file(album / "Synthetic Track.m4a"),
