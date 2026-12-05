@@ -25,8 +25,10 @@ commands listen to playback as usual.
 MusicCat freezes the order returned by Music and creates a temporary playlist
 for each batch. It checks the downloaded assets on disk, arms CoreAudio, then
 plays each identified track once. The next track starts after processing
-finishes. Repeated occurrences of a persistent track ID share one verified
-recording. Distinct playlists with the same name must be given unique names.
+finishes. If Music starts an AutoPlay recommendation at a track boundary,
+mcat checks the player and stops it. Repeated occurrences of a persistent
+track ID share one verified recording. Distinct playlists with the same name
+must be given unique names.
 
 Each album has an `album.json` in both recording modes, including ordinary
 listening sessions. It contains the available album and track tags, per-disc
@@ -52,6 +54,10 @@ Only downloads acquired for this run or a resumed run are eligible for removal.
 MusicCat selects the exact track in its temporary playlist, uses Music's
 **Remove Download** command, and checks both the cloud track state and the
 original path. Pre-existing downloads and imported originals are preserved.
+Music may ask whether to keep the original copy of a song. For a protected
+subscription download acquired by this queue, mcat confirms the file removal
+after rechecking the selected track, playlist and path. An unexpected dialog
+leaves the download pending and its message is reported in the journal.
 If the Mac is locked at cleanup time, mcat saves its place and waits before
 fetching the next batch. Unlocking lets it recheck the recordings and the
 download path, then continue automatically. Ctrl-C saves progress for a later
@@ -61,8 +67,13 @@ labels are recognized.
 
 Playlist mode uses Python 3.9 or later on `PATH` and its standard library.
 The progress journal is under `<output>/.mcat-queues/`. Run the same command
-to resume after interruption or a cleanup failure. A failed download retains
-its slot until recording succeeds. When all slots are occupied, held tracks
+to resume after interruption or a cleanup failure. If Music reports a download
+error for an identifiable request and the track is still remote, its ID goes
+to the end of the queue and frees its download slot. A downloaded asset or
+an unconfirmed transfer keeps its slot. With a batch size of one, mcat can
+also attribute Music's error 8363 when the dialog omits the filename. An
+unnamed error from several simultaneous requests keeps their slots pending.
+When all slots are occupied, held tracks
 are retried before starting more downloads. After three unsuccessful attempts
 in a run, remaining IDs stay in the journal and mcat exits with an error.
 

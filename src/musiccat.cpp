@@ -2045,6 +2045,20 @@ void run_service(const Config& config, Logger& logger, bool stop_after_first_att
                     }
                 }
 
+                if (stop_after_first_attempt && ready_fd >= 0) {
+                    // Stop a Music AutoPlay transition while CoreAudio drains the track's tail.
+                    std::string boundary = decision.kind == DecisionKind::complete ? "D" : "F";
+                    if (decision.kind == DecisionKind::complete && snapshot.state == PlayerState::playing &&
+                        snapshot.metadata.id != expected_id && snapshot.position_seconds >= 0.0 &&
+                        snapshot.position_seconds <= 3.0 && snapshot.metadata.id.size() == 16) {
+                        boundary += snapshot.metadata.id;
+                    }
+                    boundary += '\n';
+                    if (write(ready_fd, boundary.data(), boundary.size()) != static_cast<ssize_t>(boundary.size()))
+                        throw std::runtime_error("playlist controller disconnected");
+                    close(ready_fd);
+                    ready_fd = -1;
+                }
                 if (decision.kind == DecisionKind::complete) {
                     logger.info("Draining the CoreAudio output pipeline");
                     std::this_thread::sleep_for(std::chrono::milliseconds(600));
@@ -2060,11 +2074,6 @@ void run_service(const Config& config, Logger& logger, bool stop_after_first_att
                 reserve.reset();
 
                 if (stop_after_first_attempt) {
-                    if (ready_fd >= 0) {
-                        if (write(ready_fd, "D", 1) != 1) throw std::runtime_error("playlist controller disconnected");
-                        close(ready_fd);
-                        ready_fd = -1;
-                    }
                     service_stop.request_stop();
                 } else if (following_job && following_metadata) {
                     waiting_for_restart_id.clear();

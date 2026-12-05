@@ -143,6 +143,29 @@ class PlaylistTests(unittest.TestCase):
         self.assertEqual(self.music.removed, ["a", "b"])
         self.assertEqual(len(self.music.created), 2)
 
+    def test_confirmed_remote_download_failure_retries_after_other_tracks(self):
+        native = self.music
+        submissions = []
+
+        def music(action, **args):
+            if action == "download":
+                submissions.extend(args["ids"])
+                if args["ids"] == ["unavailable"]:
+                    return {"watchErrors": True}
+            if action == "downloadFailure":
+                return {"id": "unavailable", "reason": "Music error 8363"}
+            return native(action, **args)
+
+        controller = self.controller(["unavailable", "ok"], 1)
+        controller.music = music
+        with self.assertRaisesRegex(RuntimeError, "1 tracks still pending"):
+            controller.run()
+        self.assertEqual(submissions, ["unavailable", "ok", "unavailable", "unavailable"])
+        self.assertEqual(controller.j["pending"], ["unavailable"])
+        self.assertEqual(controller.j["owned"], {})
+        self.assertIn("8363", controller.j["failures"]["unavailable"]["reason"])
+        self.assertEqual(native.removed, ["ok"])
+
     def test_permanent_failure_stays_pending_and_keeps_its_download(self):
         self.ledger.fail["a"] = 3
         c = self.controller(["a", "b"], 1)

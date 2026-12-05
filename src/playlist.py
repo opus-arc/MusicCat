@@ -352,20 +352,14 @@ class Music:
     def __call__(self, action, **args):
         if self.source:
             args["source"] = self.source
-        result = subprocess.run(
-            [
-                "/usr/bin/osascript",
-                "-l",
-                "JavaScript",
-                "-e",
-                self.script,
-                action,
-                json.dumps(args, ensure_ascii=False),
-            ],
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
+        command = [
+            "/usr/bin/osascript", "-l", "JavaScript", "-e", self.script, action, json.dumps(args, ensure_ascii=False)
+        ]
+        try:
+            result = subprocess.run(command, capture_output=True, text=True, timeout=30)
+        except subprocess.TimeoutExpired as error:
+            target = args.get("id") or args.get("pid") or args.get("name") or ""
+            raise RuntimeError(f"Music timed out after {error.timeout}s during {action} {target}".rstrip()) from None
         if result.returncode:
             raise RuntimeError(result.stderr.strip() or "Music automation failed")
         value = json.loads(result.stdout)
@@ -423,16 +417,21 @@ def capture(binary, root, device, mode, music, active, t):
         os.close(write_fd)
 
     def wait_message(expected, seconds):
-        if not select.select([read_fd], [], [], seconds)[0] or os.read(read_fd, 1) != expected:
+        value = os.read(read_fd, 1) if select.select([read_fd], [], [], seconds)[0] else b""
+        if not value or value not in expected:
             raise RuntimeError(
                 "capture did not report " + ("ready" if expected == b"R" else "track completion")
             )
+        return value
 
     try:
         wait_message(b"R", 35)
         music("play", **active, id=t["id"])
-        wait_message(b"D", max(60, t["seconds"] + 65))
-        music("stop", **active)
+        boundary = wait_message(b"DF", max(60, t["seconds"] + 65))
+        successor = os.read(read_fd, 32).decode("ascii").strip()
+        stopped = music("stop", **active, id=t["id"], successor=successor, naturalEnd=boundary == b"D")
+        if stopped == "autoplay":
+            print(f"Stopped Music AutoPlay after {t['id']}", flush=True)
         if proc.wait(timeout=4 * 3600) != 0:
             raise RuntimeError("recording worker failed")
     finally:
@@ -440,7 +439,7 @@ def capture(binary, root, device, mode, music, active, t):
         if proc.poll() is None:
             proc.send_signal(signal.SIGINT)
             proc.wait()
-        music("stop", **active)
+        music("stop", **active, id=t["id"])
 
 
 class Playlist:
@@ -586,11 +585,13 @@ class Playlist:
                     self.failed(ident, "Music has no downloadable asset or its local file is missing")
                     continue
             todo.append(ident)
+        watch_errors = False
         if missing:
             # Commit ownership before the download Apple event, including on interruption.
             self.save()
             try:
-                self.music("download", **active, ids=missing)
+                receipt = self.music("download", **active, ids=missing)
+                watch_errors = isinstance(receipt, dict) and receipt.get("watchErrors")
             except (RuntimeError, subprocess.SubprocessError) as error:
                 for ident in missing:
                     self.failed(ident, error)
@@ -599,6 +600,20 @@ class Playlist:
         waiting = set(todo)
         deadline = time.monotonic() + 300
         while waiting and time.monotonic() < deadline:
+            if watch_errors and waiting.intersection(missing):
+                try:
+                    # Keep the submitted set intact: a blank filename cannot identify one of several requests.
+                    failure = self.music("downloadFailure", **active, ids=missing)
+                except (RuntimeError, subprocess.SubprocessError):
+                    watch_errors = False
+                else:
+                    if failure and failure["id"] in waiting:
+                        ident = failure["id"]
+                        if self.j["owned"].get(ident) == {"path": None}:
+                            del self.j["owned"][ident]
+                            self.failed(ident, "Music download failed: " + failure["reason"])
+                            waiting.remove(ident)
+                            self.save()
             for ident in list(waiting):
                 try:
                     track = self.music("status", id=ident, **active)
@@ -728,7 +743,13 @@ def main(argv):
             controller.run()
         finally:
             if controller.j["active"]:
-                music("stop", **controller.j["active"])
+                unwinding = sys.exc_info()[0] is not None
+                try:
+                    music("stop", **controller.j["active"])
+                except (RuntimeError, subprocess.SubprocessError) as error:
+                    if not unwinding:
+                        raise
+                    print(f"Could not stop the active Music buffer: {error}", file=sys.stderr)
 
 
 if __name__ == "__main__":
