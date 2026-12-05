@@ -12,16 +12,24 @@ deterministic state machine.
 
 ## Recording a Music playlist in 0.5
 
-Pass the exact name of an existing playlist in the Mac Music app.
+To record a playlist as Transkun MIDI, leave the Mac Music app stopped or
+paused and pass the exact name of the playlist in your library.
 
-    mcat -m --playlist "Piano practice" --buffer-size 2 --download-quality aac
-    mcat -r --playlist "Piano practice" --buffer-size 3
+    mcat -p "Piano practice"
 
-The short form `mcat -m "Piano practice"` also works. Start with Music stopped
-or paused. Without a playlist, both commands listen to playback as usual.
+MusicCat downloads and starts playback itself. This shortcut uses a two-track
+buffer and AAC for new downloads. For a full archive, add `-r`.
+
+    mcat -r -p "Piano practice"
+
+`--playlist` is the long spelling of `-p`. Explicit `-m` and `-r` also accept
+the name as a positional argument, for example `mcat -m "Piano practice"`.
+With either explicit mode the defaults are three tracks and Music’s current
+download quality. Both buffer size and quality can be overridden in any mode.
+With no playlist, `-m` and `-r` listen to playback as usual.
 
 `--buffer-size N` caps the number of tracks held for the run, including the
-current track and pending downloads. It defaults to 3. The older spelling
+current track and pending downloads. The older spelling
 `--batch-size` is accepted. The first track starts once its local asset is
 complete. While it plays and transcribes, mcat asks Music to download later
 tracks in order, one transfer at a time. A size of 1 disables lookahead.
@@ -33,7 +41,7 @@ starts. Prefetch can span two temporary playlists. MusicCat stops AutoPlay at
 track boundaries and audits all the files again at the end of each group.
 Use distinct names for playlists you want to select.
 
-`--download-quality` accepts `system` (the default), `aac` (High Quality,
+`--download-quality` accepts `system` (Music’s current setting), `aac` (High Quality,
 AAC 256 kbps), `lossless` (ALAC up to 24-bit/48 kHz), or `hi-res` (ALAC up to
 24-bit/192 kHz). The source determines the available resolution. An explicit
 tier uses Music’s Playback settings for new downloads, then restores the

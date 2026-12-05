@@ -1601,9 +1601,9 @@ void print_help() {
     Recording:
       -r, --record              Monitor Apple Music and record clean tracks
       -m, --midi-only           Keep Transkun MIDI and its folder cover for each complete track
-          --playlist <name>     Process an existing Music playlist with -r or -m
-          --buffer-size <n>     Maximum tracks in the rolling download buffer (default 3)
-          --download-quality <q>  system, aac, lossless or hi-res (default system)
+      -p, --playlist <name>     Record a playlist in order (MIDI, 2 tracks and AAC when used alone)
+          --buffer-size <n>     Maximum tracks in the download buffer (3 with explicit -m or -r)
+          --download-quality <q>  system, aac, lossless or hi-res (system with explicit -m or -r)
           --record-once         Stop after one completed or rejected attempt
 
     Configuration:
@@ -1628,8 +1628,8 @@ void print_help() {
 
     Notes:
       Specify exactly one command per invocation.
-      Downloading first is recommended, but not required. MusicCat does not
-      repair or splice network interruptions.
+      For a playlist, leave Music stopped or paused. MusicCat downloads the
+      tracks, starts playback and removes its downloads after verification.
       Disable Apple Music AutoMix/Crossfade before recording; overlapping
       transitions cannot be separated into complete individual tracks.
       Press Ctrl-C to stop the recording service cleanly.
@@ -1649,9 +1649,9 @@ void print_help_zh() {
     录制:
       -r, --record              监听 Apple Music 并录制完整、连续的曲目
       -m, --midi-only           逐曲用 Transkun 转录，只保存 MIDI 和 MIDI 文件夹封面
-          --playlist <歌单名>   配合 -r 或 -m，分批下载、播放、核对并释放本轮下载
-          --buffer-size <数量>  滚动下载缓冲的曲数上限，默认 3
-          --download-quality <档位>  system、aac、lossless 或 hi-res，默认 system
+      -p, --playlist <歌单名>   按歌单顺序录制。单独使用时生成 MIDI，缓冲 2 首，使用 AAC
+          --buffer-size <数量>  下载缓冲的曲数上限，显式使用 -m 或 -r 时默认 3 首
+          --download-quality <档位>  system、aac、lossless 或 hi-res，显式使用 -m 或 -r 时默认 system
           --record-once         完成或隔离一次录音后自动退出
 
     配置:
@@ -1671,7 +1671,7 @@ void print_help_zh() {
           --zh                  显示中文帮助
           --ja                  显示日文帮助
 
-    建议先在 Apple Music 下载曲目，但并非强制；程序不会修复或拼接网络中断。
+    指定歌单时，让 Music 保持暂停或停止即可。mcat 会下载并开始播放，每首成品通过核验后移除本次下载。
     录制前必须关闭 Apple Music 的“歌曲过渡”（自动过渡/交叉渐入渐出），
     重叠播放的两首歌曲无法还原成完整、独立的单曲。
     每次只能指定一个命令。Ctrl-C 会安全结束服务。
@@ -1690,9 +1690,9 @@ void print_help_ja() {
 
     -r, --record              Apple Music を監視して完全な曲を録音
     -m, --midi-only           曲ごとに Transkun で MIDI に変換し、MIDI とフォルダのカバー画像を保存
-        --playlist <名前>     指定したプレイリストを -r または -m で順番に録音
-        --buffer-size <曲数>  先読みを含むダウンロード保持曲数の上限（既定値 3）
-        --download-quality <品質>  system、aac、lossless、hi-res（既定値 system）
+    -p, --playlist <名前>     プレイリストを順番に録音。単独指定では MIDI、最大 2 曲、AAC
+        --buffer-size <曲数>  ダウンロード保持曲数の上限（-m または -r を明示した場合は 3）
+        --download-quality <品質>  system、aac、lossless、hi-res（-m または -r を明示した場合は system）
     -o, --output <folder>     出力フォルダを設定
     -d, --device <name>       CoreAudio 録音デバイスを設定
     -s, --status              設定と再生状態を表示
@@ -1703,8 +1703,8 @@ void print_help_ja() {
     -h, --help                英語ヘルプを表示
     -v, --version             logo とバージョンを表示
 
-    事前ダウンロードを推奨しますが必須ではありません。
-    ネットワーク中断の修復や音声の継ぎ合わせは行いません。
+    Music を停止または一時停止してからプレイリストを指定してください。
+    曲は自動でダウンロード・再生され、録音の検証後に今回のダウンロードが削除されます。
 
 )";
 }
@@ -1851,7 +1851,11 @@ bool run_service(const Config& config, Logger& logger, bool stop_after_first_att
 
     preflight(config, logger, false, false);
     print_logo_and_version();
-    logger.info("MusicCat is listening. Play an Apple Music track from its beginning (Ctrl-C exits).");
+    if (expected_id.empty()) {
+        logger.info("MusicCat is listening. Play an Apple Music track from its beginning (Ctrl-C exits).");
+    } else {
+        logger.info("Preparing the playlist recorder. MusicCat starts playback automatically.");
+    }
     logger.info("Output: " + config.output.string());
     logger.info("Device: " + config.device);
 

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(MusicCat VERSION 0.5.1
+project(MusicCat VERSION 0.5.2
     DESCRIPTION "macOS Apple Music recorder with optional MIDI and MusicXML transcription"
     LANGUAGES CXX OBJCXX
 )
@@ -43,6 +43,8 @@ if(BUILD_TESTING)
     add_test(NAME musiccat_processor_tests COMMAND musiccat_processor_tests)
     find_package(Python3 REQUIRED COMPONENTS Interpreter)
     add_test(NAME musiccat_playlist_tests COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/playlist_tests.py)
+    add_test(NAME musiccat_playlist_cli_tests COMMAND ${Python3_EXECUTABLE} -B
+        ${CMAKE_CURRENT_SOURCE_DIR}/tests/playlist_cli_tests.py $<TARGET_FILE:MusicCat>)
     add_test(NAME musiccat_download_dialog_tests COMMAND /usr/bin/osascript -l JavaScript
         ${CMAKE_CURRENT_SOURCE_DIR}/tests/download_dialogs.js ${CMAKE_CURRENT_SOURCE_DIR}/src/apple_music.js)
 endif()

@@ -73,13 +73,13 @@ int cli_entry(int argc, char* argv[]) {
     }
 
     if (options.action == Action::none) {
-        enum LongOnly { help_zh = 1000, help_ja, list_devices, record_once, models, playlist, batch_size, quality };
+        enum LongOnly { help_zh = 1000, help_ja, list_devices, record_once, models, batch_size, quality };
         static const option long_options[] = {
             {"help", no_argument, nullptr, 'h'},
             {"version", no_argument, nullptr, 'v'},
             {"record", no_argument, nullptr, 'r'},
             {"midi-only", no_argument, nullptr, 'm'},
-            {"playlist", required_argument, nullptr, playlist},
+            {"playlist", required_argument, nullptr, 'p'},
             {"buffer-size", required_argument, nullptr, batch_size},
             {"batch-size", required_argument, nullptr, batch_size},
             {"download-quality", required_argument, nullptr, quality},
@@ -98,10 +98,10 @@ int cli_entry(int argc, char* argv[]) {
 
         opterr = 0;
         int option = 0;
-        while ((option = getopt_long(argc, argv, "hvrmo:d:stl", long_options, nullptr)) != -1) {
+        while ((option = getopt_long(argc, argv, "hvrmp:o:d:stl", long_options, nullptr)) != -1) {
             bool selected = false;
             switch (option) {
-                case playlist:
+                case 'p':
                     if (options.playlist) throw std::runtime_error("duplicate --playlist");
                     options.playlist = optarg;
                     continue;
@@ -139,10 +139,15 @@ int cli_entry(int argc, char* argv[]) {
                 return EXIT_FAILURE;
             }
         }
+        if (options.playlist && options.action == Action::none) {
+            options.action = Action::midi_only;
+            if (!options.batch_size) options.batch_size = 2;
+            if (!options.quality) options.quality = "aac";
+        }
         const bool recording = options.action == Action::record || options.action == Action::midi_only;
         if (recording && !options.playlist && optind + 1 == argc) options.playlist = argv[optind++];
-        if (options.playlist && (!recording || options.playlist->empty()))
-            throw std::runtime_error("--playlist requires -m or -r and a playlist name");
+        if (options.playlist && options.playlist->empty()) throw std::runtime_error("expected a nonempty playlist name");
+        if (options.playlist && !recording) throw std::runtime_error("a playlist can only be used for recording");
         if ((options.batch_size || options.quality) && !options.playlist)
             throw std::runtime_error("download options require a playlist");
         if (optind != argc) {
