@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(MusicCat VERSION 0.5.3
+project(MusicCat VERSION 0.5.4
     DESCRIPTION "macOS Apple Music recorder with optional MIDI and MusicXML transcription"
     LANGUAGES CXX OBJCXX
 )
@@ -10,9 +10,10 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_OBJCXX_STANDARD 20)
 set(CMAKE_OBJCXX_STANDARD_REQUIRED ON)
 
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS src/apple_music.js src/playlist.py)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS src/apple_music.js src/playlist.py src/playlist_supervisor.py)
 file(READ src/apple_music.js MCAT_MUSIC_JS)
 file(READ src/playlist.py MCAT_PLAYLIST_PY)
+file(READ src/playlist_supervisor.py MCAT_SUPERVISOR_PY)
 configure_file(src/scripts.hpp.in generated/scripts.hpp @ONLY)
 
 add_library(musiccat_core STATIC
@@ -43,6 +44,7 @@ if(BUILD_TESTING)
     add_test(NAME musiccat_processor_tests COMMAND musiccat_processor_tests)
     find_package(Python3 REQUIRED COMPONENTS Interpreter)
     add_test(NAME musiccat_playlist_tests COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/playlist_tests.py)
+    add_test(NAME musiccat_playlist_longrun_tests COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/playlist_longrun_tests.py)
     add_test(NAME musiccat_playlist_cli_tests COMMAND ${Python3_EXECUTABLE} -B
         ${CMAKE_CURRENT_SOURCE_DIR}/tests/playlist_cli_tests.py $<TARGET_FILE:MusicCat>)
     add_test(NAME musiccat_download_dialog_tests COMMAND /usr/bin/osascript -l JavaScript

@@ -24,13 +24,55 @@ from itertools import islice
 from threading import Event
 
 
-def atomic_json(path, value):
+class ControllerStatus:
+    """Activity from the controller thread and verified progress are distinct signals."""
+
+    def __init__(self):
+        self.fd = None
+        self.next_heartbeat = 0
+        self.verified = False
+
+    def send(self, value=b"H", *, force=False):
+        if self.fd is None or (value == b"." and self.verified):
+            return
+        now = time.monotonic()
+        if value == b"H" and now < self.next_heartbeat and not force:
+            return
+        try:
+            os.write(self.fd, value)
+        except BlockingIOError:
+            return
+        except BrokenPipeError:
+            self.fd = None
+            return
+        self.next_heartbeat = now + 15
+        if value == b".":
+            self.verified = True
+
+    @contextmanager
+    def repairing(self):
+        self.send(b"L")
+        try:
+            yield
+        finally:
+            self.send(force=True)
+
+
+controller_status = ControllerStatus()
+
+
+def json_line(value, compact=False):
+    if compact:
+        return json.dumps(value, ensure_ascii=False, separators=(",", ":")) + "\n"
+    return json.dumps(value, ensure_ascii=False, indent=2) + "\n"
+
+
+def atomic_json(path, value, *, compact=False):
     path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile("w", dir=path.parent, prefix=".mcat-", delete=False) as f:
+    with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=path.parent, prefix=".mcat-", delete=False) as f:
         temp = Path(f.name)
         try:
-            json.dump(value, f, indent=2, ensure_ascii=False)
-            f.write("\n")
+            f.write(json_line(value, compact))
             f.flush()
             os.fsync(f.fileno())
         except BaseException:
@@ -46,6 +88,7 @@ def sha256(path):
     digest = hashlib.sha256()
     with path.open("rb") as f:
         for block in iter(lambda: f.read(1024 * 1024), b""):
+            controller_status.send()
             digest.update(block)
     return digest.hexdigest()
 
@@ -246,6 +289,7 @@ class Library:
         for name in self.inventory.keys() - names:
             del self.inventory[name]
         for name in names:
+            controller_status.send()
             mirror = self.index / (name + ".json")
             visible = self.library / name / "album.json"
             stamps = []
@@ -313,6 +357,7 @@ class Library:
     def restore(self, album, path, role, spec, track):
         # Restore an identified artifact inside its album. Preserve any conflicting bytes.
         for parent, dirs, names in os.walk(self.library, followlinks=False):
+            controller_status.send()
             dirs[:] = [d for d in dirs if not d.startswith(".") and not (Path(parent) / d).is_symlink()]
             for name in names:
                 source = Path(parent) / name
@@ -370,7 +415,8 @@ class Library:
             return False
         # The indexed, validated source already contains the original performance.
         # Keep a failed local conversion pending instead of starting another Music recording.
-        with tempfile.TemporaryDirectory(prefix=".mcat-repair-", dir=album) as tmp:
+        work_parent = os.environ.get("MCAT_PLAYLIST_WORK") or album
+        with controller_status.repairing(), tempfile.TemporaryDirectory(prefix=".mcat-repair-", dir=work_parent) as tmp:
             stage = Path(tmp) / ("result" + extension)
             if role == "midi":
                 wav = Path(tmp) / "input.wav"
@@ -397,6 +443,7 @@ class Library:
             return True
 
     def verify(self, track_id, rebuild=False):
+        controller_status.send()
         if rebuild:
             self.local_errors.pop(track_id, None)
             if self.verify(track_id):
@@ -584,6 +631,18 @@ def download_signature(t):
     return None
 
 
+class MusicTimeout(RuntimeError):
+    """Music did not acknowledge the Apple event before its deadline."""
+
+
+class ControllerRestart(Exception):
+    """A recording process needs its entire private session retired before retry."""
+
+
+class PlaylistIncomplete(RuntimeError):
+    """The current pass exhausted its retries with recordings still missing."""
+
+
 class Music:
     def __init__(self, script):
         self.script = script
@@ -595,13 +654,23 @@ class Music:
         command = [
             "/usr/bin/osascript", "-l", "JavaScript", "-e", self.script, action, json.dumps(args, ensure_ascii=False)
         ]
-        try:
-            result = subprocess.run(command, capture_output=True, text=True, timeout=30)
-        except subprocess.TimeoutExpired as error:
+        attempts = 3 if action in ("source", "state", "status", "members") else 1
+        timeout = 120 if action == "source" else 30
+        failure = "timed out"
+        for attempt in range(attempts):
+            try:
+                result = subprocess.run(command, capture_output=True, text=True, timeout=timeout)
+                if result.returncode == 0:
+                    break
+                if not re.search(r"(?<!\d)-(1712|600|609)(?!\d)", result.stderr):
+                    raise RuntimeError(result.stderr.strip() or "Music automation failed")
+                failure = result.stderr.strip()
+            except subprocess.TimeoutExpired:
+                failure = "timed out"
             target = args.get("id") or args.get("pid") or args.get("name") or ""
-            raise RuntimeError(f"Music timed out after {error.timeout}s during {action} {target}".rstrip()) from None
-        if result.returncode:
-            raise RuntimeError(result.stderr.strip() or "Music automation failed")
+            if attempt + 1 == attempts:
+                raise MusicTimeout(f"Music {action} {target}: {failure}")
+            time.sleep(2 ** attempt)
         value = json.loads(result.stdout)
         if action == "source":
             self.source = value["pid"]
@@ -642,13 +711,31 @@ def requirements(mode):
     return roles
 
 
+WORKER_STOP_GRACE = 15
+
+
+def stop_worker(proc):
+    if proc.poll() is None:
+        proc.send_signal(signal.SIGINT)
+        try:
+            proc.wait(timeout=WORKER_STOP_GRACE)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                pass  # The foreground supervisor will reap the private session.
+            raise ControllerRestart("recording worker did not stop; recovering its audio and converter processes") from None
+    if proc.returncode is not None and proc.returncode < 0 and proc.returncode != -signal.SIGINT:
+        raise ControllerRestart(f"recording worker exited on signal {-proc.returncode}")
+
+
 def capture(binary, root, device, mode, music, active, t, prefetch):
     read_fd, write_fd = os.pipe()
     try:
         proc = subprocess.Popen(
             [binary, "--playlist-worker", mode, t["id"], str(write_fd), str(root), device, t["path"]],
             pass_fds=(write_fd,),
-            start_new_session=True,
         )
     except BaseException:
         os.close(read_fd)
@@ -660,6 +747,7 @@ def capture(binary, root, device, mode, music, active, t, prefetch):
         deadline = time.monotonic() + seconds
         value = b""
         while time.monotonic() < deadline:
+            controller_status.send()
             if select.select([read_fd], [], [], min(0.25, max(0, deadline - time.monotonic())))[0]:
                 value = os.read(read_fd, 1)
                 break
@@ -699,10 +787,12 @@ def capture(binary, root, device, mode, music, active, t, prefetch):
         wait_message(b"P", 45, starting)
         watch_prompt = False
         boundary = wait_message(b"DF", max(60, t["seconds"] + 65), prefetch)
+        if not select.select([read_fd], [], [], 2)[0]:
+            raise RuntimeError("recording worker did not finish reporting the track boundary")
         transition = os.read(read_fd, 32).decode("ascii").strip()
         successor = transition if re.fullmatch(r"[0-9a-fA-F]{16}", transition) else ""
         stopped = music("stop", **active, id=t["id"], successor=successor,
-                        observedStop=transition == "S", naturalEnd=boundary == b"D")
+                        observedStop=transition == "S", observedRestart=transition == "R", naturalEnd=boundary == b"D")
         if boundary == b"D" and stopped != "autoplay" and music("state") == "playing":
             print(f"Music is still playing after {t['id']}; observed successor {successor or '(unresolved)'}", flush=True)
         if stopped == "autoplay":
@@ -714,16 +804,16 @@ def capture(binary, root, device, mode, music, active, t, prefetch):
                 proc.wait(timeout=0.4)
             except subprocess.TimeoutExpired:
                 pass
-        if proc.poll() == os.EX_TEMPFAIL:
+        if proc.poll() is None:
+            raise RuntimeError("recording worker exceeded its four-hour processing deadline")
+        if proc.returncode == os.EX_TEMPFAIL:
             raise RuntimeError("CoreAudio input samples were dropped or capture diagnostics were unavailable")
         if proc.poll() != 0:
             raise RuntimeError("recording worker failed")
     finally:
         os.close(read_fd)
         try:
-            if proc.poll() is None:
-                proc.send_signal(signal.SIGINT)
-                proc.wait()
+            stop_worker(proc)
             if watch_prompt and play_request is not None and not play_request.cancel():
                 try:
                     deadline = time.monotonic() + 3
@@ -806,6 +896,7 @@ class DownloadWindow:
         raise RuntimeError("download did not finish" + (": " + last_error if last_error else ""))
 
     def pump(self):
+        controller_status.send()
         if self.job:
             ident, stage, future, fresh = self.job
             if not future.done():
@@ -878,6 +969,7 @@ class Playlist:
     def __init__(self, root, source, mode, batch, music, library, recorder):
         self.music, self.library, self.record = music, library, recorder
         self.batch = batch
+        self.root = root
         self.path = root / ".mcat-queues" / (source["pid"] + "-" + mode + ".json")
         self.j = (
             json.loads(self.path.read_bytes())
@@ -893,19 +985,102 @@ class Playlist:
         )
         if self.j["source"] != source["pid"] or self.j["mode"] != mode:
             raise ValueError("journal identity mismatch")
+        self.old_order = None
+        if "orderDigest" in self.j:
+            digest = self.j.pop("orderDigest")
+            if not re.fullmatch(r"[0-9a-f]{64}", digest):
+                raise ValueError("invalid playlist order digest")
+            self.old_order = self.order_path(digest)
+            try:
+                data = self.old_order.read_bytes()
+            except FileNotFoundError:
+                data = b""
+            if hashlib.sha256(data).hexdigest() != digest:
+                data = json_line(source["ids"], True).encode()
+            ranges = self.j.pop("pendingRanges")
+            self.j.pop("pendingCount", None)
+            if hashlib.sha256(data).hexdigest() == digest:
+                order = list(dict.fromkeys(json.loads(data)))
+            else:
+                # The old positions are unusable. Keep ownership and recheck today's source by ID.
+                print("Saved playlist order unavailable; rebuilding the queue from Music and verified files.",
+                      file=sys.stderr, flush=True)
+                order = []
+                ranges = list(self.j["owned"]) + source["ids"]
+            pending = []
+            for item in ranges:
+                if isinstance(item, str):  # A held download may no longer be in the source.
+                    pending.append(item)
+                elif len(item) == 2 and 0 <= item[0] < item[1] <= len(order):
+                    pending.extend(order[item[0]:item[1]])
+                else:
+                    raise ValueError("invalid pending playlist range")
+            self.j["pending"] = pending
         self.ids = list(dict.fromkeys(source["ids"]))
+        self.positions = {ident: i for i, ident in enumerate(self.ids)}
         self.tries = {}
         self.last_error = {}
         self.j["sourceOrder"] = source["ids"]
+        self.order_digest = None
+        self.cached_pending = None
+
+    def order_path(self, digest):
+        return self.path.with_suffix("." + digest + ".order")
 
     def save(self):
+        controller_status.send()
+        if self.order_digest is None:
+            order = self.j["sourceOrder"]
+            digest = hashlib.sha256(json_line(order, True).encode()).hexdigest()
+            # Publish the immutable order before a checkpoint can refer to it.
+            atomic_json(self.order_path(digest), order, compact=True)
+            self.order_digest = digest
+        pending = self.j["pending"]
+        if pending is not self.cached_pending:
+            # Most of a long queue is a contiguous suffix of the source order.
+            ranges = []
+            for ident in pending:
+                i = self.positions.get(ident)
+                if i is None:
+                    ranges.append(ident)
+                elif ranges and isinstance(ranges[-1], list) and ranges[-1][1] == i:
+                    ranges[-1][1] = i + 1
+                else:
+                    ranges.append([i, i + 1])
+            self.cached_pending, self.ranges = pending, ranges
+        state = {k: v for k, v in self.j.items() if k not in ("sourceOrder", "pending")}
+        atomic_json(self.path, dict(state, orderDigest=self.order_digest, pendingRanges=self.ranges,
+                                    pendingCount=len(pending)), compact=True)
+
+    def finish_checkpoint(self):
         atomic_json(self.path, self.j)
+        for path in {self.old_order, self.order_path(self.order_digest) if self.order_digest else None}:
+            if path is not None:
+                path.unlink(missing_ok=True)
 
     def failed(self, ident, reason):
         self.tries[ident] = self.tries.get(ident, 0) + 1
         self.last_error[ident] = str(reason)
         self.j["failures"][ident] = {"attemptsThisRun": self.tries[ident], "reason": str(reason)}
         print(f"Retry at end: {ident}: {reason}", file=sys.stderr, flush=True)
+
+    def wait_for_space(self, track):
+        # Budget for simultaneous capture, the stereo transcription WAV and archive encodes.
+        mib = 1024 * 1024
+        rate = 512 * 1024 if self.j["mode"] == "m" else 896 * 1024
+        needed = 256 * mib + int((track["seconds"] + 30) * rate)
+        waiting = False
+        while shutil.disk_usage(self.root).free < needed:
+            controller_status.send()
+            if not waiting:
+                reason = f"Waiting for {needed / mib:.0f} MiB free on {self.root} before recording."
+                self.j["failures"][track["id"]] = {"stage": "waitingForSpace", "reason": reason}
+                self.save()
+                print(reason, flush=True)
+                waiting = True
+            time.sleep(30)
+        if waiting:
+            print(f"Disk space restored; continuing {track['id']}.", flush=True)
 
     def dispose_list(self):
         active = self.j["active"]
@@ -949,6 +1124,7 @@ class Playlist:
                 self.save()
                 print(f"{ident}: {reason} Ctrl-C saves progress.", flush=True)
                 while music_session_locked():
+                    controller_status.send()
                     time.sleep(3)
                 continue  # The download or the user's recordings may have changed while we waited.
             if not self.library.verify(ident):
@@ -959,6 +1135,11 @@ class Playlist:
                 raise RuntimeError("Pause or stop Music before resuming download cleanup")
             try:
                 self.music("evict", **active, id=ident, path=original)
+            except MusicTimeout:
+                # The native command may already have removed the file. Observe its effect first.
+                if music_session_locked():
+                    continue
+                break
             except (RuntimeError, subprocess.SubprocessError):
                 if music_session_locked():
                     continue
@@ -977,11 +1158,12 @@ class Playlist:
                 self.save()
                 return
             time.sleep(0.5)
-        raise RuntimeError(f"Music has not confirmed removal of {ident}; cleanup remains pending")
+        raise MusicTimeout(f"Music has not confirmed removal of {ident}; cleanup remains pending")
 
     def run_batch(self, ids, ahead, active=None):
         info, batch_ids = {}, []
         for ident in ids:
+            controller_status.send()
             try:
                 t = self.music("status", id=ident, **(active or {}))
                 if t["id"] != ident:
@@ -1021,6 +1203,7 @@ class Playlist:
         deferred = []
         for ident in batch_ids:
             valid = self.library.verify(ident, rebuild=True)
+            cleanup_pending = ident in self.j["owned"]
             if not valid and ident in self.library.local_errors:
                 self.failed(ident, self.library.local_errors[ident])
                 window.retire(ident)
@@ -1040,6 +1223,7 @@ class Playlist:
                         if self.library.identify(ident, store):
                             print(f"Reused catalog recording {store}: {ident}", flush=True)
                         else:
+                            self.wait_for_space(track)
                             self.record(active, track)
                             self.library.refresh(force=True)
                             self.library.identify(ident, store, recorded=True)
@@ -1057,6 +1241,8 @@ class Playlist:
                     self.j["failures"][ident] = {"stage": "removeDownload", "reason": str(error)}
                     self.save()
                     raise
+                if (not valid or cleanup_pending) and ident not in self.j["owned"]:
+                    controller_status.send(b".")
             elif ident not in self.last_error:
                 self.failed(ident, "required recording artifacts missing or damaged")
             self.save()
@@ -1077,6 +1263,9 @@ class Playlist:
                 self.process_queue(quality_scope)
             finally:
                 self.downloads.cancel.set()
+                # Keep the ordinary on-disk format when exiting cleanly or by Ctrl-C.
+                if self.order_digest or self.old_order:
+                    self.finish_checkpoint()
 
     def process_queue(self, quality_scope):
         active = self.j["active"]
@@ -1087,7 +1276,7 @@ class Playlist:
             # Older journals only have the pending order. A partially filled or changed list is rebuilt.
             expected = active.get("order", self.j["pending"][:len(members)])
             if (active["pid"] and members and len(members) <= self.batch and members == expected
-                and all(i in self.ids or i in self.j["owned"] for i in members)):
+                and all(i in self.positions or i in self.j["owned"] for i in members)):
                 resume_batch = members
             else:
                 self.dispose_list()
@@ -1095,7 +1284,7 @@ class Playlist:
         pending = deque(
             i
             for i in waiting
-            if (i in self.ids or i in self.j["owned"])
+            if (i in self.positions or i in self.j["owned"])
             and (i in self.j["owned"] or not self.library.verify(i, rebuild=True))
         )
         if (pending or resume_batch) and self.music("state") == "playing":
@@ -1106,12 +1295,13 @@ class Playlist:
             self.process_batches(pending, resume_batch)
         missing = [i for i in self.ids if not self.library.verify(i)]
         self.j["pending"] = list(dict.fromkeys(missing + list(self.j["owned"])))
+        missing_ids = set(self.j["pending"])
         self.j["failures"] = {
-            i: reason for i, reason in self.j["failures"].items() if i in self.j["pending"]
+            i: reason for i, reason in self.j["failures"].items() if i in missing_ids
         }
         self.save()
         if self.j["pending"]:
-            raise RuntimeError(
+            raise PlaylistIncomplete(
                 f"{len(self.j['pending'])} tracks still pending; resume using the same playlist. Journal: {self.path}"
             )
         print(f"Verified {len(self.ids)} tracks. {self.path}", flush=True)
@@ -1144,6 +1334,39 @@ class Playlist:
                     pending.append(i)
             self.j["pending"] = list(pending)
             self.save()
+
+
+@contextmanager
+def manage_autoplay(music, path, needed):
+    def restore():
+        previous = json.loads(path.read_bytes())["previous"]
+        if music("autoplay", expected=False, target=previous) is not previous:
+            raise MusicTimeout("Music AutoPlay restoration is pending")
+        path.unlink()
+
+    if path.exists():
+        restore()
+    if not needed:
+        yield
+        return
+    try:
+        previous = music("autoplay")
+    except (RuntimeError, subprocess.SubprocessError) as error:
+        print(f"Could not read Music AutoPlay: {error}", file=sys.stderr, flush=True)
+        previous = None
+    if previous is not True:
+        if previous is None:
+            print("Music AutoPlay control unavailable. Watching each track boundary.", flush=True)
+        yield
+        return
+    atomic_json(path, {"previous": previous})
+    try:
+        if music("autoplay", expected=True, target=False) is not False:
+            raise MusicTimeout("Music did not confirm disabling AutoPlay")
+        print("Music AutoPlay disabled for this playlist run.", flush=True)
+        yield
+    finally:
+        restore()
 
 
 @contextmanager
@@ -1184,37 +1407,37 @@ def download_quality(music, path, quality):
 def main(argv):
     binary, output, device, mode, name, batch, quality, script = argv
     root = Path(output).resolve()
+    if "MCAT_PROGRESS_FD" in os.environ:
+        controller_status.fd = int(os.environ.pop("MCAT_PROGRESS_FD"))
+        os.set_inheritable(controller_status.fd, False)
+        os.set_blocking(controller_status.fd, False)
+        controller_status.send()
     music = Music(script)
     lockdir = Path.home() / "Library/Application Support/MusicCat"
-    lockdir.mkdir(parents=True, exist_ok=True)
-    with (lockdir / "playlist.lock").open("a") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise RuntimeError("another managed playlist is running")
-        source = music("source", name=name)
-        library = Library(root, mode, requirements(mode))
-        controller = Playlist(
-            root,
-            source,
-            mode,
-            int(batch),
-            music,
-            library,
-            lambda active, t: capture(binary, root, device, mode, music, active, t, controller.downloads.pump),
-        )
-        try:
-            controller.run(lambda needed: download_quality(
-                music, lockdir / "download-quality.json", quality if needed else "system"))
-        finally:
-            if controller.j["active"]:
-                unwinding = sys.exc_info()[0] is not None
-                try:
-                    music("stop", **controller.j["active"])
-                except (RuntimeError, subprocess.SubprocessError) as error:
-                    if not unwinding:
-                        raise
-                    print(f"Could not stop the active Music buffer: {error}", file=sys.stderr)
+    source = music("source", name=name)
+    library = Library(root, mode, requirements(mode))
+    controller = Playlist(
+        root, source, mode, int(batch), music, library,
+        lambda active, t: capture(binary, root, device, mode, music, active, t, controller.downloads.pump),
+    )
+
+    @contextmanager
+    def playback_settings(needed):
+        with download_quality(music, lockdir / "download-quality.json", quality if needed else "system"), \
+                manage_autoplay(music, lockdir / "autoplay.json", needed):
+            yield
+
+    try:
+        controller.run(playback_settings)
+    finally:
+        if controller.j["active"]:
+            unwinding = sys.exc_info()[0] is not None
+            try:
+                music("stop", **controller.j["active"])
+            except (RuntimeError, subprocess.SubprocessError) as error:
+                if not unwinding:
+                    raise
+                print(f"Could not stop the active Music buffer: {error}", file=sys.stderr)
 
 
 if __name__ == "__main__":
@@ -1228,6 +1451,9 @@ if __name__ == "__main__":
     except KeyboardInterrupt:
         print("Playlist interrupted. Run the same command to resume.", file=sys.stderr)
         sys.exit(130)
+    except (ControllerRestart, MusicTimeout, PlaylistIncomplete) as error:
+        print("mcat:", error, file=sys.stderr, flush=True)
+        sys.exit(os.EX_TEMPFAIL)
     except Exception as error:
         print("mcat:", error, file=sys.stderr)
         sys.exit(1)

@@ -1822,7 +1822,7 @@ void run_playlist(const Config& config, Logger& logger, const std::string& name,
     _NSGetExecutablePath(nullptr, &size);
     std::vector<char> executable(size);
     if (_NSGetExecutablePath(executable.data(), &size) != 0) throw std::runtime_error("cannot locate mcat executable");
-    std::vector<std::string> args{"python3", "-c", kPlaylistController, std::filesystem::canonical(executable.data()).string(),
+    std::vector<std::string> args{"python3", "-c", kPlaylistSupervisor, kPlaylistController, std::filesystem::canonical(executable.data()).string(),
         std::filesystem::absolute(config.output).string(), config.device,
         config.mode == RecordingMode::midi_only ? "m" : "r", name, std::to_string(batch_size), quality, kMusicAutomation};
     std::vector<char*> argv;
@@ -1859,21 +1859,23 @@ bool run_service(const Config& config, Logger& logger, bool stop_after_first_att
     logger.info("Output: " + config.output.string());
     logger.info("Device: " + config.device);
 
-    std::filesystem::path midi_workspace;
-    if (config.mode == RecordingMode::midi_only) {
-        const auto parent = config.output / ".mcat-work";
+    std::filesystem::path capture_workspace;
+    const char* managed_work = expected_id.empty() ? nullptr : std::getenv("MCAT_PLAYLIST_WORK");
+    if (managed_work || config.mode == RecordingMode::midi_only) {
+        const auto parent = managed_work ? std::filesystem::path(managed_work) : config.output / ".mcat-work";
         std::filesystem::create_directories(parent);
-        auto pattern = (parent / "midi-XXXXXX").string();
-        if (!mkdtemp(pattern.data())) throw std::system_error(errno, std::generic_category(), "create MIDI workspace");
-        midi_workspace = pattern;
-        logger.info("MIDI-only recording: keeping each MIDI and its folder cover.");
+        auto pattern = (parent / "take-XXXXXX").string();
+        if (!mkdtemp(pattern.data())) throw std::system_error(errno, std::generic_category(), "create recording workspace");
+        capture_workspace = pattern;
     }
+    if (config.mode == RecordingMode::midi_only)
+        logger.info("MIDI-only recording: keeping each MIDI and its folder cover.");
     // A failed recorder or a full queue can leave files that never reach Processor.
     const ScopeExit discard_workspace([&] {
-        if (!midi_workspace.empty()) {
+        if (!capture_workspace.empty()) {
             std::error_code error;
-            std::filesystem::remove_all(midi_workspace, error);
-            if (error) logger.error("Could not remove " + midi_workspace.string() + ": " + error.message());
+            std::filesystem::remove_all(capture_workspace, error);
+            if (error) logger.error("Could not remove " + capture_workspace.string() + ": " + error.message());
         }
     });
 
@@ -1908,12 +1910,12 @@ bool run_service(const Config& config, Logger& logger, bool stop_after_first_att
     const auto start_slot = [&]() {
         CaptureSlot slot;
         slot.recorder = std::make_unique<Recorder>(logger);
-        if (midi_workspace.empty()) {
+        if (capture_workspace.empty()) {
             Metadata standby;
             standby.title = "standby";
             slot.path = make_work_path(config, standby);
         } else {
-            slot.path = midi_workspace / (std::to_string(++capture_number) + ".flac");
+            slot.path = capture_workspace / (std::to_string(++capture_number) + ".flac");
         }
         slot.started_at = std::chrono::steady_clock::now();
         slot.recorder->start(config.device, slot.path);
@@ -2079,6 +2081,10 @@ bool run_service(const Config& config, Logger& logger, bool stop_after_first_att
                     } else if (decision.kind == DecisionKind::complete && snapshot.query_ok &&
                                snapshot.state == PlayerState::stopped) {
                         boundary += "S";
+                    } else if (decision.kind == DecisionKind::complete && snapshot.query_ok &&
+                               snapshot.metadata.id == expected_id &&
+                               decision.reason == "track reached its natural end and restarted") {
+                        boundary += "R";
                     }
                     boundary += '\n';
                     if (write(ready_fd, boundary.data(), boundary.size()) != static_cast<ssize_t>(boundary.size()))

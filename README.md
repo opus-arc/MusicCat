@@ -46,6 +46,8 @@ MusicCat takes the source order from Music and creates temporary playback
 playlists. Each verified recording frees its download before the next recording
 starts. Prefetch can span two temporary playlists. MusicCat stops AutoPlay at
 track boundaries and audits all the files again at the end of each group.
+When Music exposes its AutoPlay switch, mcat turns it off for the run and
+restores the previous setting on exit or recovery.
 Use distinct names for playlists you want to select.
 
 `--download-quality` accepts `system` (Music’s current setting), `aac` (High Quality,
@@ -99,7 +101,26 @@ Events and Accessibility access. English, Chinese and Japanese Music menu
 labels are recognized.
 
 Playlist mode uses Python 3.9 or later on `PATH` and its standard library.
-The progress journal is under `<output>/.mcat-queues/`. Run the same command
+For an unattended run, leave the playlist command running in the logged-in
+Music session. It holds a macOS idle-sleep assertion for its lifetime. A
+foreground supervisor restarts the controller after a crash, a stalled
+recording worker, ten minutes without controller activity, or an exhausted
+retry pass. Long recordings report activity throughout playback and transcription.
+Local file repairs use their conversion deadlines. The supervisor retires the previous audio
+and converter processes before resuming from the verified library. After
+failures with no further verified progress it backs off for 5, 20 and 60
+seconds, then reports the remaining work. Ctrl-C stops the run.
+
+Before starting each new recording, the controller checks free space on the
+output volume against the duration of the track and the temporary files for
+the selected mode. If space is low it records the reason, waits, and resumes
+automatically when space returns. Plan room for the accumulated FLAC and
+M4A files when using `-r`. After a logout, reboot or loss of the entire
+foreground command, start the same command again.
+
+The progress journal is under `<output>/.mcat-queues/`. During a run its
+`pendingCount` includes the current buffer and its remaining queue at the
+latest buffer checkpoint. The source order is stored once per run. Run the same command
 to resume after interruption or a cleanup failure. If Music reports a download
 error for an identifiable request and the track is still remote, its ID goes
 to the end of the queue and frees its download slot. A downloaded asset or

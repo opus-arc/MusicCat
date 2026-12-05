@@ -337,6 +337,67 @@ function run(argv) {
         }
         return "requested";
     }
+    function autoplay() {
+        const se = Application("System Events"), app = se.applicationProcesses.byName("Music");
+        if (dialogs(app).length) return null;
+        function toggle() {
+            for (let attempt = 0; ; ++attempt) {
+                try {
+                    const matches = [];
+                    for (const win of app.windows()) for (const split of win.splitterGroups())
+                        for (const group of split.groups()) for (const box of group.checkboxes()) {
+                            try {
+                                if (box.attributes.byName("AXIdentifier").value() === "autoplay" && box.enabled())
+                                    matches.push(box);
+                            } catch (_) {}
+                        }
+                    return matches.length === 1 ? matches[0] : null;
+                } catch (error) {
+                    if (attempt >= 3 || ![-1719, -1728].includes(error.errorNumber)) throw error;
+                    delay(0.15); // The queue pane is replacing its Accessibility elements.
+                }
+            }
+        }
+        const show = ["Show Playing Next", "Show Up Next", "显示待播清单", "顯示待播清單", "次に再生を表示"];
+        const hide = ["Hide Playing Next", "Hide Up Next", "隐藏待播清单", "隱藏待播清單", "次に再生を非表示"];
+        function panel(labels) {
+            const menus = app.menuBars[0].menuBarItems().filter(item =>
+                ["View", "显示", "顯示", "表示"].includes(item.name()));
+            if (menus.length !== 1) return false;
+            // Music updates Show/Hide Playing Next when the View menu opens.
+            menus[0].click();
+            delay(0.12);
+            const items = menus[0].menus[0].menuItems;
+            const names = items.name().filter(name => labels.includes(name));
+            if (names.length === 1 && items.byName(names[0]).enabled()) {
+                items.byName(names[0]).click();
+                return true;
+            }
+            if (app.frontmost()) se.keyCode(53);
+            return false;
+        }
+        let opened = false;
+        try {
+            let box = toggle();
+            if (!box) {
+                music.activate();
+                opened = panel(show);
+                if (opened) for (let i = 0; i < 6 && !box; ++i) { delay(0.15); box = toggle(); }
+            }
+            if (!box) return null;
+            function checked() {
+                const v = box.value();
+                return v === 1 || v === true ? true : v === 0 || v === false ? false : null;
+            }
+            const value = checked();
+            if (typeof args.target !== "boolean" || value !== args.expected || value === args.target) return value;
+            box.click();
+            for (let i = 0; i < 12 && checked() !== args.target; ++i) delay(0.1);
+            return checked();
+        } finally {
+            if (opened) panel(hide);
+        }
+    }
     let result;
     switch (action) {
         case "source": {
@@ -348,6 +409,7 @@ function run(argv) {
         }
         case "state": result = music.playerState(); break;
         case "downloadQuality": result = downloadQuality(); break;
+        case "autoplay": result = autoplay(); break;
         case "status": result = trackStatus(args.id); break;
         case "metadata": result = metadata(); break;
         case "catalogArtwork": result = catalogArtwork(argv[2]); break;
@@ -435,7 +497,7 @@ function run(argv) {
                             music.stop();
                         } else if (args.naturalEnd && (!args.successor || args.successor === id) &&
                             /^[0-9a-f]{16}$/i.test(id) && current.class().toLowerCase() === "urltrack" &&
-                            (args.successor === id || sawStop || music.playerPosition() <= 3)) {
+                            (args.successor === id || sawStop || args.observedRestart || music.playerPosition() <= 3)) {
                             // AutoPlay can start in the middle of the recommendation. An exact successor
                             // from the worker, or a stopped-to-URL transition observed here, identifies it.
                             // Recheck both the queue and the exact item before stopping it.

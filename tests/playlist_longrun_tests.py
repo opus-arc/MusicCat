@@ -1,0 +1,244 @@
+"""Check unattended recovery with real child processes and isolated playlist state."""
+
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+
+from playlist_tests import CaptureLedger, FakeMusic, p
+import playlist_supervisor as supervisor
+
+
+class LongRunTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.lock = (self.root / "lock").open("a")
+        self.addCleanup(self.lock.close)
+        self.ledger = CaptureLedger()
+        self.music = FakeMusic(self.root)
+
+    def controller(self, ids):
+        return p.Playlist(self.root, {"pid": "0000000000000001", "ids": ids}, "m", 2,
+                          self.music, self.ledger, self.ledger.record)
+
+    def test_hard_restart_reads_compact_checkpoint_even_after_source_edit(self):
+        ids = [f"{i:016X}" for i in range(6415)]
+        first = self.controller(ids + [ids[0]])
+        pending = ids[3010:] + ["old-held", ids[3], ids[8]]
+        first.j.update(pending=pending, owned={"old-held": {"path": None}})
+        first.save()
+        self.assertLess(first.path.stat().st_size, 420)
+        previous_order = first.order_path(first.order_digest)
+        saved = previous_order.stat().st_mtime_ns
+        first.save()
+        self.assertEqual(previous_order.stat().st_mtime_ns, saved)
+        resumed = self.controller(ids[1:])
+        self.assertEqual(resumed.j["pending"], pending)
+        self.assertIn("old-held", resumed.j["owned"])
+        resumed.save()
+        resumed.finish_checkpoint()
+        self.assertEqual(json.loads(first.path.read_bytes())["sourceOrder"], ids[1:])
+        self.assertFalse(list(first.path.parent.glob("*.order")))
+
+    def test_read_timeouts_retry_and_mutations_await_reconciliation(self):
+        music = p.Music("script")
+        timeout = subprocess.TimeoutExpired("osascript", 30)
+        disconnected = subprocess.CompletedProcess([], 1, "", "Connection is invalid. (-609)")
+        ok = subprocess.CompletedProcess([], 0, '"stopped"', "")
+        with patch.object(p.time, "sleep"), patch.object(p.subprocess, "run",
+                side_effect=[timeout, disconnected, ok]) as run:
+            self.assertEqual(music("state"), "stopped")
+            self.assertEqual(run.call_count, 3)
+        with patch.object(p.subprocess, "run", side_effect=timeout) as run:
+            with self.assertRaises(p.MusicTimeout):
+                music("evict", id="track")
+            self.assertEqual(run.call_count, 1)
+
+    def test_lost_order_snapshot_keeps_owned_downloads_and_verified_files(self):
+        first = self.controller(["a", "b", "c"])
+        first.j.update(pending=["c", "b"], owned={"c": {"path": None}})
+        first.save()
+        first.order_path(first.order_digest).unlink()
+        self.assertEqual(self.controller(["a", "b", "c"]).j["pending"], ["c", "b"])
+        edited = self.controller(["b", "a", "d"])
+        self.ledger.done.update(["a", "b"])
+        self.assertEqual(edited.j["owned"], {"c": {"path": None}})
+        with patch.object(p, "DOWNLOAD_POLL", 0.002), patch.object(p, "music_session_locked", return_value=False):
+            edited.run()
+        self.assertEqual(self.ledger.calls, ["c", "d"])
+        self.assertFalse(edited.j["owned"])
+
+    def test_removal_timeout_after_native_success_does_not_repeat_the_action(self):
+        controller = self.controller(["a", "b"])
+        def music(action, **args):
+            result = self.music(action, **args)
+            if action == "evict":
+                raise p.MusicTimeout("reply lost")
+            return result
+        controller.music = music
+        with patch.object(p, "DOWNLOAD_POLL", 0.002), patch.object(p, "music_session_locked", return_value=False):
+            controller.run()
+        self.assertEqual(self.music.removed, ["a", "b"])
+        self.assertEqual(self.ledger.calls, ["a", "b"])
+
+    def test_disk_pressure_waits_then_continues_the_same_recording(self):
+        controller = self.controller(["a"])
+        usage = p.shutil.disk_usage(self.root)
+        def inspect_wait(seconds):
+            self.assertFalse(self.ledger.calls)
+            self.assertEqual(json.loads(controller.path.read_bytes())["failures"]["a"]["stage"], "waitingForSpace")
+        with patch.object(p, "DOWNLOAD_POLL", 0.002), patch.object(p, "music_session_locked", return_value=False), \
+                patch.object(p.shutil, "disk_usage", side_effect=[usage._replace(free=1), usage]), \
+                patch.object(p.time, "sleep", side_effect=inspect_wait):
+            controller.run()
+        self.assertEqual(self.ledger.calls, ["a"])
+        self.assertEqual(self.music.removed, ["a"])
+
+    def test_autoplay_restores_after_interrupt_and_abrupt_exit(self):
+        state = True
+        path = self.root / "autoplay.json"
+        def music(action, **args):
+            nonlocal state
+            self.assertEqual(action, "autoplay")
+            if args.get("expected") is state:
+                state = args["target"]
+            return state
+        with self.assertRaises(KeyboardInterrupt):
+            with p.manage_autoplay(music, path, True):
+                self.assertIs(state, False)
+                self.assertTrue(path.exists())
+                raise KeyboardInterrupt
+        self.assertTrue(state)
+        self.assertFalse(path.exists())
+        state = False
+        p.atomic_json(path, {"previous": True})
+        with p.manage_autoplay(music, path, False):
+            self.assertTrue(state)
+        self.assertFalse(path.exists())
+
+    def test_worker_ignoring_interrupt_has_a_bounded_shutdown(self):
+        prog = 'import signal,time; signal.signal(signal.SIGINT, signal.SIG_IGN); print("ready",flush=True); time.sleep(60)'
+        with subprocess.Popen([sys.executable, "-c", prog], stdout=subprocess.PIPE, text=True) as worker:
+            try:
+                self.assertEqual(worker.stdout.readline().strip(), "ready")
+                start = time.monotonic()
+                with patch.object(p, "WORKER_STOP_GRACE", 0.1), self.assertRaises(p.ControllerRestart):
+                    p.stop_worker(worker)
+                self.assertLess(time.monotonic() - start, 3)
+                self.assertEqual(worker.poll(), -signal.SIGKILL)
+            finally:
+                if worker.poll() is None:
+                    worker.kill()
+
+    def test_crash_reaps_orphan_converter_and_resumes_without_old_scratch(self):
+        child = """
+import os, signal, subprocess, sys, time
+from pathlib import Path
+root = Path(sys.argv[1])
+work = Path(os.environ["MCAT_PLAYLIST_WORK"])
+marker = root / "converter"
+if not marker.exists():
+    (work / "partial.wav").touch()
+    (root / "first-work").write_text(str(work))
+    code = '''import os, signal, sys, time
+from pathlib import Path
+os.setpgrp()
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+Path(sys.argv[1]).write_text(str(os.getpid()))
+time.sleep(60)'''
+    subprocess.Popen([sys.executable, "-c", code, str(marker)])
+    deadline = time.monotonic() + 5
+    while not marker.exists() and time.monotonic() < deadline: time.sleep(0.01)
+    os.kill(os.getpid(), signal.SIGKILL)
+assert not Path((root / "first-work").read_text()).exists()
+assert not work.joinpath("partial.wav").exists()
+"""
+        code = supervisor.supervise([sys.executable, "-c", child, str(self.root)], self.lock.fileno(),
+                                    delays=(0,), work_parent=self.root)
+        self.assertEqual(code, 0)
+        status = subprocess.run(["/bin/ps", "-p", (self.root / "converter").read_text(), "-o", "stat="],
+                                capture_output=True, text=True)
+        self.assertTrue(status.returncode != 0 or status.stdout.strip().startswith("Z"))
+        self.assertFalse(list(self.root.glob("playlist-*")))
+
+    def test_restart_budget_resets_only_after_progress(self):
+        child = """
+import os, sys
+from pathlib import Path
+marker = Path(sys.argv[1])
+attempt = int(marker.read_text()) + 1 if marker.exists() else 1
+marker.write_text(str(attempt))
+if attempt == 2: os.write(int(os.environ["MCAT_PROGRESS_FD"]), b".")
+sys.exit(os.EX_TEMPFAIL)
+"""
+        marker = self.root / "attempts"
+        code = supervisor.supervise([sys.executable, "-c", child, str(marker)], self.lock.fileno(), delays=(0,))
+        self.assertEqual((code, marker.read_text()), (1, "3"))
+
+    def test_controller_heartbeat_preserves_live_work_and_recovers_a_stall(self):
+        child = """
+import os, sys, time
+from pathlib import Path
+marker = Path(sys.argv[1])
+fd = int(os.environ["MCAT_PROGRESS_FD"])
+if not marker.exists():
+    for _ in range(6):
+        os.write(fd, b"H")
+        time.sleep(0.10)
+    os.write(fd, b"L")
+    time.sleep(0.60)
+    os.write(fd, b"H")
+    marker.write_text("stalled")
+    time.sleep(60)
+assert marker.read_text() == "stalled"
+marker.write_text("resumed")
+"""
+        marker = self.root / "activity"
+        result = supervisor.supervise([sys.executable, "-c", child, str(marker)], self.lock.fileno(),
+                                      delays=(0,), idle_timeout=0.45)
+        self.assertEqual((result, marker.read_text()), (0, "resumed"))
+
+    def test_operator_interrupt_stops_cleanly_without_restart(self):
+        child = """
+import sys, time
+from pathlib import Path
+marker = Path(sys.argv[1])
+with marker.open("a") as mark: mark.write("started\\n")
+try: time.sleep(60)
+except KeyboardInterrupt:
+    with marker.open("a") as mark: mark.write("stopped\\n")
+    sys.exit(130)
+"""
+        driver = """
+import os, sys
+sys.path.insert(0, sys.argv[1])
+from playlist_supervisor import supervise
+with open(os.devnull, "r") as lock:
+    sys.exit(supervise([sys.executable, "-c", sys.argv[2], sys.argv[3]], lock.fileno(), delays=(0,)))
+"""
+        marker = self.root / "operator"
+        with subprocess.Popen([sys.executable, "-B", "-c", driver, str(Path(p.__file__).parent), child,
+                               str(marker)], start_new_session=True) as process:
+            try:
+                deadline = time.monotonic() + 6
+                while not marker.exists() and time.monotonic() < deadline:
+                    time.sleep(0.02)
+                self.assertTrue(marker.exists())
+                process.send_signal(signal.SIGINT)
+                self.assertEqual(process.wait(timeout=8), 130)
+                self.assertEqual(marker.read_text().splitlines(), ["started", "stopped"])
+            finally:
+                if process.poll() is None:
+                    process.terminate()
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -2,4 +2,5 @@
 namespace musiccat {
 inline constexpr char kMusicAutomation[] = R"MCAT_JS(@MCAT_MUSIC_JS@)MCAT_JS";
 inline constexpr char kPlaylistController[] = R"MCAT_PY(@MCAT_PLAYLIST_PY@)MCAT_PY";
+inline constexpr char kPlaylistSupervisor[] = R"MCAT_PY(@MCAT_SUPERVISOR_PY@)MCAT_PY";
 }

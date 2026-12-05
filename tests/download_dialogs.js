@@ -125,9 +125,34 @@ function run(argv) {
     checkBoundary("native AutoPlay starts mid-song", {successor: "ABCDEF0123456789", position: 27}, 1);
     checkBoundary("observed stop followed by a mid-song recommendation", {startsAt: 300, position: 20}, 1);
     checkBoundary("worker saw the stop before a mid-song recommendation", {observedStop: true, position: 15}, 1);
+    checkBoundary("requested track reset at its natural end before a recommendation", {observedRestart: true, position: 15}, 1);
     checkBoundary("other playlist", {list: "AAAAAAAAAAAAAAAA"}, 0);
     checkBoundary("different observed successor", {successor: "AAAAAAAAAAAAAAAA"}, 0);
     checkBoundary("already active playback", {position: 20}, 0);
     checkBoundary("interrupted capture", {naturalEnd: false}, 0);
+    function checkAutoPlay(label, options) {
+        let open = options.open, enabled = true, changes = 0;
+        const box = key => ({enabled: () => true, attributes: {byName: () => ({value: () => key})},
+            value: () => Number(enabled), click: () => {
+                if (key !== "autoplay") throw Error("unrelated setting changed");
+                enabled = !enabled;
+                ++changes;
+            }});
+        const win = {subrole: () => options.dialog ? "AXDialog" : "AXStandardWindow", sheets: () => [],
+            splitterGroups: () => [{groups: () => [{checkboxes: () => open
+                ? (options.missing ? [box("mixing")] : [box("mixing"), box("autoplay")]) : []}]}]};
+        const items = {name: () => [open ? "隐藏待播清单" : "显示待播清单"],
+            byName: () => ({enabled: () => true, click: () => { open = !open; }})};
+        const app = {windows: () => [win], menuBars: [{menuBarItems: () => [
+            {name: () => "显示", menus: [{menuItems: items}], click: () => {}}]}]};
+        const invoke = bridge(name => name === "Music" ? {libraryPlaylists: [{}], activate: () => {}}
+            : {applicationProcesses: {byName: () => app}}, () => {}, {}, Date);
+        const value = JSON.parse(invoke(["autoplay", JSON.stringify({expected: true, target: false})]));
+        if (open !== options.open || value !== options.value || changes !== options.changes) throw Error(label);
+    }
+    checkAutoPlay("visible AutoPlay switch", {open: true, value: false, changes: 1});
+    checkAutoPlay("restore a closed queue panel", {open: false, value: false, changes: 1});
+    checkAutoPlay("leave the adjacent mixing switch alone", {open: false, missing: true, value: null, changes: 0});
+    checkAutoPlay("preserve an existing dialog", {open: true, dialog: true, value: null, changes: 0});
     return "Download confirmation, private playback and track boundary checks passed";
 }
