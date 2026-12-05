@@ -7,6 +7,7 @@ import plistlib
 import struct
 import sys
 import tempfile
+from threading import Event
 import unittest
 from unittest.mock import patch
 
@@ -569,6 +570,73 @@ class PlaylistTests(unittest.TestCase):
         descriptor.unlink()
         t["seconds"] = 30
         self.assertIsNone(p.download_signature(t))
+
+
+class PlaybackStartTests(unittest.TestCase):
+    def test_wait_for_confirmed_start_then_accept_an_immediate_boundary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            worker = root / "worker"
+            worker.write_text(f"#!{sys.executable}\n" + """\
+import os, sys, time
+from pathlib import Path
+fd = int(sys.argv[4])
+root = Path(sys.argv[5])
+os.write(fd, b"R")
+deadline = time.monotonic() + 8
+while not (root / "started").exists() and time.monotonic() < deadline:
+    time.sleep(0.02)
+if (root / "started").exists():
+    os.write(fd, b"PDS")
+""")
+            worker.chmod(0o755)
+            actions, prefetched = [], []
+            local_choice = Event()
+
+            def music(action, **args):
+                actions.append(action)
+                if action == "preparePlayback":
+                    return {"watchSharePlay": True}
+                if action == "play":
+                    self.assertTrue(local_choice.wait(5))
+                if action == "playbackPrompt":
+                    (root / "started").touch()
+                    local_choice.set()
+                    return "private"
+                return "stopped"
+
+            track = {"id": "0123456789ABCDEF", "path": "test", "seconds": 1}
+            p.capture(str(worker), root, "device", "m", music, {}, track, lambda: prefetched.append(True))
+            self.assertEqual(actions[:3], ["preparePlayback", "play", "playbackPrompt"])
+            self.assertTrue(prefetched)
+
+    def test_worker_exit_before_start_cancels_only_the_requested_prompt(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            worker = root / "worker"
+            worker.write_text(f"#!{sys.executable}\n" + """\
+import os, sys, time
+from pathlib import Path
+os.write(int(sys.argv[4]), b"R")
+sent = Path(sys.argv[5]) / "play-sent"
+deadline = time.monotonic() + 5
+while not sent.exists() and time.monotonic() < deadline:
+    time.sleep(0.02)
+""")
+            worker.chmod(0o755)
+            track = {"id": "0123456789ABCDEF", "path": "test", "seconds": 1800}
+            calls = []
+
+            def music(action, **args):
+                calls.append((action, args))
+                if action == "play":
+                    (root / "play-sent").touch()
+                return {"watchSharePlay": True} if action == "preparePlayback" else True
+
+            with self.assertRaisesRegex(RuntimeError, "did not start.*0123456789ABCDEF"):
+                p.capture(str(worker), root, "device", "r", music, {}, track, lambda: None)
+            self.assertEqual(calls[-2:], [("playbackPrompt", {"id": track["id"], "cancel": True}),
+                                         ("stop", {"id": track["id"]})])
 
 
 class SessionTests(unittest.TestCase):

@@ -121,6 +121,33 @@ function run(argv) {
         }
         return result;
     }
+    function musicSharePlayPrompts() {
+        const apps = Application("System Events").applicationProcesses;
+        const center = apps.byName("UserNotificationCenter"), found = [];
+        function scan(windows, labels) {
+            for (const window of windows) {
+                const text = window.staticTexts.value();
+                const row = labels.find(item => text.includes(item[0]));
+                if (row) found.push({window, row});
+            }
+        }
+        if (center.exists()) scan(center.windows(), [
+            ["SharePlay “Music” content?", "Start Only for Me", "SharePlay", "Cancel"],
+            ["同播共享“音乐”内容？", "仅为本人开始", "同播共享", "取消"],
+            ["要同播共享「音樂」內容嗎？", "自己開始", "同播共享", "取消"],
+            ["要同播同享「音樂」內容嗎？", "只為自己開始", "同播同享", "取消"],
+            ["“ミュージック”のコンテンツをSharePlayしますか?", "自分に対してだけ開始", "SharePlay", "キャンセル"]
+        ]);
+        // For imported music the Music app presents a different, two-button dialog.
+        scan(dialogs(apps.byName("Music")), [
+            ["Select music from the Apple Music catalog to listen using SharePlay in the Music app.", "Play Only for Me", "Cancel"],
+            ["从Apple Music曲库选择音乐以在“音乐”App中使用同播共享进行聆听。", "仅为本人播放", "取消"],
+            ["從Apple Music目錄中選擇音樂來在「音樂」App中使用「同播共享」聆聽。", "自己播放", "取消"],
+            ["從Apple Music目錄中選擇音樂來在「音樂」App中使用同播同享聆聽。", "只為自己播放", "取消"],
+            ["ミュージックアプリでSharePlayを使用して視聴するには、Apple Musicのカタログからミュージックを選択してください。", "自分に対してだけ再生", "キャンセル"]
+        ]);
+        return found;
+    }
     function downloadScope() {
         if (args.token) return owned(false);
         if (!args.source || args.ids.length !== 1) throw Error("a source playlist and one track are required");
@@ -354,9 +381,33 @@ function run(argv) {
             result = {watchErrors: watchErrors}; break;
         }
         case "downloadFailure": result = downloadFailure(); break;
+        case "preparePlayback": {
+            if (music.playerState() === "playing") throw Error("Music is already playing");
+            byID(owned(false).tracks, args.id);
+            let before = null;
+            try { before = musicSharePlayPrompts(); } catch (_) { /* Accessibility is optional for playback. */ }
+            if (before && before.length) throw Error("A Music SharePlay prompt was already open before playback");
+            result = {watchSharePlay: before !== null}; break;
+        }
         case "play": {
             if (music.playerState() === "playing") throw Error("Music is already playing");
             music.play(byID(owned(false).tracks, args.id), {once: true}); result = true; break;
+        }
+        case "playbackPrompt": {
+            if (music.playerState() === "playing") { result = "playing"; break; }
+            let prompts;
+            try { prompts = musicSharePlayPrompts(); } catch (_) { result = "unavailable"; break; }
+            if (!prompts.length) { result = "waiting"; break; }
+            if (prompts.length !== 1) throw Error("Ambiguous Music SharePlay prompt");
+            const {window, row} = prompts[0], buttons = window.buttons(), names = buttons.map(b => b.name());
+            if (names.length !== row.length - 1 || !row.slice(1).every(name => names.includes(name)))
+                throw Error("Unrecognized Music SharePlay choices");
+            byID(owned(false).tracks, args.id);
+            const cancel = args.cancel === true;
+            const button = buttons.find(b => b.name() === row[cancel ? row.length - 1 : 1]);
+            if (!button.enabled()) { result = "waiting"; break; }
+            if (music.playerState() === "playing") { result = "playing"; break; }
+            button.click(); result = cancel ? "cancelled" : "private"; break;
         }
         case "stop": {
             const p = owned(true);

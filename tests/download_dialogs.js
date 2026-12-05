@@ -55,6 +55,50 @@ function run(argv) {
     check("unexpected extra action", {buttons: [...original, "从资料库删除"]}, [command], true);
     check("disabled confirmation", {disabled: "删除文件"}, [command], true);
 
+    function checkSharePlay(label, options, expected) {
+        const clicks = [], buttons = options.buttons || ["同播共享", "仅为本人开始", "取消"];
+        const dialog = {subrole: () => "AXDialog", staticTexts: {value: () => [options.title || "同播共享“音乐”内容？"]},
+            buttons: () => buttons.map(name => ({name: () => name, enabled: () => !options.disabled,
+                click: () => clicks.push(name)}))};
+        const windows = Array(options.windows ?? 1).fill(dialog);
+        const center = {exists: () => true, windows: () => options.inMusic ? [] : windows};
+        const buffer = {persistentID: () => pid, description: () => "MusicCat " + token,
+            tracks: {whose: () => () => options.missing ? [] : [{}]}};
+        const music = {libraryPlaylists: [{}], userPlaylists: {whose: () => () => [buffer]},
+            playerState: () => options.playing ? "playing" : "stopped", play: () => clicks.push("play")};
+        const events = {applicationProcesses: {byName: name => {
+            if (name === "Music") return {windows: () => options.inMusic ? windows : []};
+            if (name !== "UserNotificationCenter" || options.unavailable) throw Error("no access");
+            return center;
+        }}};
+        const invoke = bridge(name => name === "Music" ? music : events, () => {}, {}, Date);
+        let result;
+        try { result = JSON.parse(invoke([options.action || "playbackPrompt", JSON.stringify({token, pid, id, cancel: options.cancel})])); }
+        catch (error) { result = "error"; }
+        if (JSON.stringify([result, clicks]) !== JSON.stringify(expected))
+            throw Error(label + ": " + JSON.stringify([result, clicks]));
+    }
+    checkSharePlay("new Music prompt", {}, ["private", ["仅为本人开始"]]);
+    checkSharePlay("interrupted Music start", {cancel: true}, ["cancelled", ["取消"]]);
+    const imported = {inMusic: true, title: "从Apple Music曲库选择音乐以在“音乐”App中使用同播共享进行聆听。",
+        buttons: ["取消", "仅为本人播放"]};
+    checkSharePlay("imported music", imported, ["private", ["仅为本人播放"]]);
+    checkSharePlay("interrupted imported music", {...imported, cancel: true}, ["cancelled", ["取消"]]);
+    checkSharePlay("unrelated Music dialog", {...imported, title: "不支持"}, ["waiting", []]);
+    checkSharePlay("English Music prompt", {title: "SharePlay “Music” content?",
+        buttons: ["Cancel", "SharePlay", "Start Only for Me"]}, ["private", ["Start Only for Me"]]);
+    checkSharePlay("another app", {title: "同播共享“播客”内容？"}, ["waiting", []]);
+    checkSharePlay("two Music prompts", {windows: 2}, ["error", []]);
+    checkSharePlay("changed choices", {buttons: ["同播共享", "取消"]}, ["error", []]);
+    checkSharePlay("unavailable private option", {disabled: true}, ["waiting", []]);
+    checkSharePlay("track left the buffer", {missing: true}, ["error", []]);
+    checkSharePlay("another track is playing", {playing: true}, ["playing", []]);
+    checkSharePlay("preexisting Music prompt", {action: "preparePlayback"}, ["error", []]);
+    checkSharePlay("prepare an ordinary start", {action: "preparePlayback", windows: 0}, [{watchSharePlay: true}, []]);
+    checkSharePlay("prepare without Accessibility", {action: "preparePlayback", unavailable: true},
+        [{watchSharePlay: false}, []]);
+    checkSharePlay("send the play event", {action: "play", windows: 0}, [true, ["play"]]);
+
     function checkBoundary(label, options, expectedStops) {
         const next = "ABCDEF0123456789";
         let time = 0, stops = 0;
@@ -85,5 +129,5 @@ function run(argv) {
     checkBoundary("different observed successor", {successor: "AAAAAAAAAAAAAAAA"}, 0);
     checkBoundary("already active playback", {position: 20}, 0);
     checkBoundary("interrupted capture", {naturalEnd: false}, 0);
-    return "Download confirmation and playback boundary checks passed";
+    return "Download confirmation, private playback and track boundary checks passed";
 }

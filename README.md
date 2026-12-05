@@ -22,6 +22,13 @@ buffer and AAC for new downloads. For a full archive, add `-r`.
 
     mcat -r -p "Piano practice"
 
+During a FaceTime call, managed playback can trigger Music’s SharePlay prompt.
+For a new prompt it recognizes, MusicCat chooses **Start Only for Me**. It
+confirms the recorder saw the requested track start before timing its duration.
+On the test Mac, four recordings made during a call peaked 8 dB lower than
+earlier captures of the same tracks at the same download quality. Record
+outside a call when matching archive levels matters.
+
 `--playlist` is the long spelling of `-p`. Explicit `-m` and `-r` also accept
 the name as a positional argument, for example `mcat -m "Piano practice"`.
 With either explicit mode the defaults are three tracks and Music’s current

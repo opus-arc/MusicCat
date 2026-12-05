@@ -656,25 +656,49 @@ def capture(binary, root, device, mode, music, active, t, prefetch):
     finally:
         os.close(write_fd)
 
-    def wait_message(expected, seconds, recording=False):
+    def wait_message(expected, seconds, pump=None):
         deadline = time.monotonic() + seconds
         value = b""
         while time.monotonic() < deadline:
-            if recording:
-                prefetch()
             if select.select([read_fd], [], [], min(0.25, max(0, deadline - time.monotonic())))[0]:
                 value = os.read(read_fd, 1)
                 break
+            if pump:
+                pump()
         if not value or value not in expected:
+            if expected == b"P":
+                raise RuntimeError(f"Music did not start the requested recording {t['id']}")
             raise RuntimeError(
                 "capture did not report " + ("ready" if expected == b"R" else "track completion")
             )
         return value
 
+    start_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="mcat-play")
+    play_request = None
+    watch_prompt = False
     try:
         wait_message(b"R", 35)
-        music("play", **active, id=t["id"])
-        boundary = wait_message(b"DF", max(60, t["seconds"] + 65), recording=True)
+        receipt = music("preparePlayback", **active, id=t["id"])
+        watch_prompt = isinstance(receipt, dict) and receipt.get("watchSharePlay")
+        # Music can hold its play Apple event open until its own SharePlay dialog is answered.
+        play_request = start_pool.submit(music, "play", **active, id=t["id"])
+        next_prompt_check = time.monotonic() + 0.75
+
+        def starting():
+            nonlocal watch_prompt, next_prompt_check
+            if play_request.done():
+                play_request.result()
+            prefetch()
+            if watch_prompt and time.monotonic() >= next_prompt_check:
+                result = music("playbackPrompt", **active, id=t["id"])
+                watch_prompt = result == "waiting"
+                next_prompt_check = time.monotonic() + 1
+                if result == "private":
+                    print("Starting Music playback for this Mac only.", flush=True)
+
+        wait_message(b"P", 45, starting)
+        watch_prompt = False
+        boundary = wait_message(b"DF", max(60, t["seconds"] + 65), prefetch)
         transition = os.read(read_fd, 32).decode("ascii").strip()
         successor = transition if re.fullmatch(r"[0-9a-fA-F]{16}", transition) else ""
         stopped = music("stop", **active, id=t["id"], successor=successor,
@@ -696,10 +720,22 @@ def capture(binary, root, device, mode, music, active, t, prefetch):
             raise RuntimeError("recording worker failed")
     finally:
         os.close(read_fd)
-        if proc.poll() is None:
-            proc.send_signal(signal.SIGINT)
-            proc.wait()
-        music("stop", **active, id=t["id"])
+        try:
+            if proc.poll() is None:
+                proc.send_signal(signal.SIGINT)
+                proc.wait()
+            if watch_prompt and play_request is not None and not play_request.cancel():
+                try:
+                    deadline = time.monotonic() + 3
+                    while music("playbackPrompt", **active, id=t["id"], cancel=True) == "waiting" and time.monotonic() < deadline:
+                        time.sleep(0.2)
+                except (RuntimeError, subprocess.SubprocessError) as error:
+                    print(f"Could not dismiss the pending Music playback prompt: {error}", file=sys.stderr)
+        finally:
+            try:
+                start_pool.shutdown(wait=True, cancel_futures=True)
+            finally:
+                music("stop", **active, id=t["id"])
 
 
 DOWNLOAD_POLL = 1.0

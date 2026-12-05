@@ -2023,6 +2023,8 @@ bool run_service(const Config& config, Logger& logger, bool stop_after_first_att
                     std::this_thread::sleep_for(std::chrono::milliseconds(350));
                     continue;
                 }
+                if (ready_fd >= 0 && write(ready_fd, "P", 1) != 1)
+                    throw std::runtime_error("playlist controller disconnected at track start");
                 waiting_for_restart_id.clear();
                 active_job = prepare_job(decision, *capture, snapshot);
                 logger.info("Capturing: " + decision.metadata->title + " — " + decision.metadata->artist);
