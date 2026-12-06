@@ -88,6 +88,12 @@ void test_midi_only(const std::filesystem::path& root, const std::filesystem::pa
     auto too_short = make_job("short", "Rejected");
     too_short.metadata.duration_seconds = 60.0;
     processor.enqueue(std::move(too_short));
+    auto muted_tail = make_job("muted-tail", "Muted tail");
+    muted_tail.metadata.duration_seconds = 72.0;
+    require(std::system(("ffmpeg -v error -y -f lavfi -i sine=frequency=220:duration=4 "
+                         "-af apad -t 74 " + quote(muted_tail.raw_flac)).c_str()) == 0,
+            "generate a short audible introduction followed by digital silence");
+    processor.enqueue(std::move(muted_tail));
     processor.enqueue(make_job("failed-model", "Failed conversion"));
     processor.enqueue(make_job("truncated", "Incomplete MIDI"));
     processor.enqueue(make_job("first", "New album"));
@@ -125,7 +131,7 @@ void test_midi_only(const std::filesystem::path& root, const std::filesystem::pa
             "transcribe the duration-limited stereo WAV with position-alignment tail padding");
     require(!std::filesystem::exists(library / ".Rejected") && !std::filesystem::exists(library / "Rejected") &&
             !std::filesystem::exists(library / "Failed conversion") &&
-            !std::filesystem::exists(library / "Incomplete MIDI"),
+            !std::filesystem::exists(library / "Incomplete MIDI") && !std::filesystem::exists(library / "Muted tail"),
             "discard interrupted, QC-rejected and failed transcriptions before publishing");
     require(std::filesystem::is_empty(work), "clean all per-track audio, recorder logs and artwork");
 

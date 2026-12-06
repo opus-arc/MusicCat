@@ -120,6 +120,17 @@ When another Music settings window or dialog is already open, mcat waits
 and checks again at intervals of up to one minute. Recording resumes from
 the verified library when Music becomes available.
 
+For managed playlists, mcat checks Music's own volume after arming the capture
+device. If Music is muted or its volume is zero, mcat restores the last audible
+level seen by the controller. It uses 75/100 when a run starts at zero. If Music
+is silenced during playback, mcat discards that take and retries the same track
+from the beginning. At exit it restores the setting it temporarily changed if
+the active setting still matches its override. System output volume is independent.
+To keep Music off the speakers during Loopback capture, enable **Mute when
+capturing** on the Music source. The audio quality check also rejects a continuous
+near-silent interval below −85 dB that spans at least 60 seconds and 90% of a
+recording.
+
 Before starting each new recording, the controller checks free space on the
 output volume against the duration of the track and the temporary files for
 the selected mode. If space is low it records the reason, waits, and resumes

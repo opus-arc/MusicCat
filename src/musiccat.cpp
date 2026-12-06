@@ -317,12 +317,20 @@ double audio_duration(const std::filesystem::path& file) {
     return duration;
 }
 
-std::pair<double, double> audio_levels(const std::filesystem::path& file, double trim_seconds) {
+struct CaptureLevels {
+    double mean_db;
+    double peak_db;
+    bool sustained_silence;
+};
+
+CaptureLevels audio_levels(const std::filesystem::path& file, double trim_seconds, double duration) {
     std::vector<std::string> args = {"ffmpeg", "-hide_banner"};
     if (trim_seconds > 0.0) {
         args.insert(args.end(), {"-ss", std::to_string(trim_seconds)});
     }
-    args.insert(args.end(), {"-i", file.string(), "-af", "volumedetect", "-f", "null", "-"});
+    const std::string filter = "silencedetect=noise=-85dB:d=" +
+        std::to_string(std::max(60.0, 0.90 * duration)) + ",volumedetect";
+    args.insert(args.end(), {"-i", file.string(), "-t", std::to_string(duration), "-af", filter, "-f", "null", "-"});
     const auto result = run_process(args, false);
     auto parse_level = [&result](const std::string& label) {
         const auto position = result.output.rfind(label);
@@ -334,7 +342,8 @@ std::pair<double, double> audio_levels(const std::filesystem::path& file, double
         if (value == "-inf") return -std::numeric_limits<double>::infinity();
         return parse_double(value);
     };
-    return {parse_level("mean_volume: "), parse_level("max_volume: ")};
+    return {parse_level("mean_volume: "), parse_level("max_volume: "),
+            result.output.find("silence_start:") != std::string::npos};
 }
 
 struct SourceAlignment {
@@ -537,13 +546,15 @@ tell application "Music"
     try
         set locationValue to my safePath(location of t)
     end try
+    set silentOutput to "0"
+    if mute or sound volume is 0 then set silentOutput to "1"
     -- Read position last. Metadata access can take hundreds of milliseconds;
     -- pairing the final position with the query-completion timestamp keeps
     -- pre-roll alignment independent of that variable delay.
     try
         set positionValue to player position as text
     end try
-    return my joinFields({"1", "1", stateValue, positionValue, idValue, titleValue, artistValue, albumValue, durationValue, locationValue})
+    return my joinFields({"1", "1", stateValue, positionValue, idValue, titleValue, artistValue, albumValue, durationValue, locationValue, silentOutput})
 end tell
 )APPLESCRIPT";
 
@@ -713,6 +724,13 @@ Decision CaptureStateMachine::observe(const Snapshot& snapshot) {
     }
     unavailable_since_.reset();
 
+    if (current_ && snapshot.state == PlayerState::playing && snapshot.metadata.id == current_->id &&
+        snapshot.inaudible_music_output) {
+        const auto metadata = current_;
+        reset();
+        return finish_decision(DecisionKind::reject, "Apple Music muted or playback volume reached zero", metadata);
+    }
+
     if (!current_) {
         if (!snapshot.music_running || snapshot.state != PlayerState::playing) return {};
         const auto& metadata = snapshot.metadata;
@@ -864,6 +882,7 @@ Snapshot AppleMusicClient::snapshot() const {
         metadata.album = fields[7];
         metadata.duration_seconds = parse_double(fields[8]);
         metadata.source_path = fields[9];
+        snapshot.inaudible_music_output = fields.size() > 10 && fields[10] == "1";
         if (metadata.id.empty()) {
             metadata.id = metadata.title + "\x1f" + metadata.artist + "\x1f" +
                           metadata.album + "\x1f" + std::to_string(static_cast<int>(metadata.duration_seconds));
@@ -1422,9 +1441,13 @@ void Processor::process(ProcessingJob job) {
                    "s, captured " + std::to_string(effective_duration) + "s after alignment");
         return;
     }
-    const auto [mean_db, peak_db] = audio_levels(job.raw_flac, leading_trim);
+    const auto [mean_db, peak_db, sustained_silence] = audio_levels(job.raw_flac, leading_trim, target_duration);
     if (!std::isfinite(peak_db) || peak_db < -70.0) {
         reject("captured audio is silent or below -70 dBFS");
+        return;
+    }
+    if (sustained_silence) {
+        reject("near-silent interval covers at least 90% of the recording and 60 seconds");
         return;
     }
     logger_.info("Audio QC: " + std::to_string(effective_duration) + " s, mean " +
@@ -2167,6 +2190,8 @@ bool run_service(const Config& config, Logger& logger, bool stop_after_first_att
                 if (stop_after_first_attempt && ready_fd >= 0) {
                     // Stop a Music AutoPlay transition while CoreAudio drains the track's tail.
                     std::string boundary = decision.kind == DecisionKind::complete ? "D" : "F";
+                    if (decision.kind == DecisionKind::reject && snapshot.inaudible_music_output &&
+                        snapshot.state == PlayerState::playing && snapshot.metadata.id == expected_id) boundary = "M";
                     if (decision.kind == DecisionKind::complete && snapshot.state == PlayerState::playing &&
                         snapshot.metadata.id != expected_id && snapshot.metadata.id.size() == 16 &&
                         snapshot.metadata.id.find_first_not_of("0123456789ABCDEFabcdef") == std::string::npos) {

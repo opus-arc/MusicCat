@@ -15,7 +15,7 @@
 
 namespace musiccat {
 
-inline constexpr const char* kVersion = "0.5.10";
+inline constexpr const char* kVersion = "0.5.11";
 
 struct Metadata {
     std::string id;
@@ -47,6 +47,7 @@ struct Snapshot {
     double position_seconds = 0.0;
     Metadata metadata;
     std::chrono::steady_clock::time_point observed_at{};
+    bool inaudible_music_output = false;
 };
 
 enum class DecisionKind { none, start, complete, reject };

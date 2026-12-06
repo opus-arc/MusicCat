@@ -62,6 +62,30 @@ class LongRunTests(unittest.TestCase):
                 music("evict", id="track")
             self.assertEqual(run.call_count, 1)
 
+    def test_capture_volume_recovers_zero_and_mute_and_respects_external_changes(self):
+        state = {"level": 61, "muted": False}
+        receipt = self.root / "capture-volume.json"
+        def music(action, **args):
+            self.assertEqual(action, "captureVolume")
+            if args.get("expected") == state:
+                state.update(args["target"])
+            return state.copy()
+        volume = p.CaptureVolume(music, receipt)
+        volume.prepare()
+        self.assertFalse(receipt.exists())
+        state.update(level=0)
+        volume.prepare()
+        self.assertEqual(state, {"level": 61, "muted": False})
+        p.CaptureVolume(music, receipt).restore()
+        self.assertEqual(state, {"level": 0, "muted": False})
+        state.update(level=53, muted=True)
+        volume.prepare()
+        self.assertEqual(state, {"level": 53, "muted": False})
+        state.update(level=37)
+        volume.restore()
+        self.assertEqual(state, {"level": 37, "muted": False})
+        self.assertFalse(receipt.exists())
+
     def test_lost_order_snapshot_keeps_owned_downloads_and_verified_files(self):
         first = self.controller(["a", "b", "c"])
         first.j.update(pending=["c", "b"], owned={"c": {"path": None}})

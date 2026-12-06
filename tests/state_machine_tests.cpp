@@ -38,6 +38,16 @@ int main() {
     const auto origin = Clock::now();
 
     {
+        musiccat::CaptureStateMachine state;
+        require(state.observe(playing(0.0, origin)).kind == musiccat::DecisionKind::start,
+                "start an audible recording");
+        auto silenced = playing(4.64, origin + std::chrono::seconds(5));
+        silenced.inaudible_music_output = true;
+        require(state.observe(silenced).kind == musiccat::DecisionKind::reject,
+                "reject muted playback even while the Music clock is advancing");
+    }
+
+    {
         const std::string long_unicode = std::string(99, 'a') + "猫";
         const std::string sanitized = musiccat::sanitize_component(long_unicode, 100);
         require(sanitized == std::string(99, 'a'),

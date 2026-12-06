@@ -426,6 +426,18 @@ function run(argv) {
             result = {pid: p.persistentID(), ids: ids}; break;
         }
         case "state": result = music.playerState(); break;
+        case "captureVolume": {
+            const read = () => ({level: music.soundVolume(), muted: music.mute()});
+            const previous = read(), t = args.target, e = args.expected;
+            if (t && e && e.level === previous.level && e.muted === previous.muted) {
+                if (!Number.isInteger(t.level) || t.level < 0 || t.level > 100 || typeof t.muted !== "boolean")
+                    throw Error("invalid Music capture volume");
+                if (music.playerState() === "playing") throw Error("Music playback changed before setting capture volume");
+                if (previous.level !== t.level) music.soundVolume = t.level;
+                if (music.mute() !== t.muted) music.mute = t.muted;
+            }
+            result = t ? read() : previous; break;
+        }
         case "downloadQuality": result = downloadQuality(); break;
         case "autoplay": result = autoplay(); break;
         case "status": result = trackStatus(args.id); break;

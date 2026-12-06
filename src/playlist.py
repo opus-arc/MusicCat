@@ -768,7 +768,39 @@ def stop_worker(proc):
         raise ControllerRestart(f"recording worker exited on signal {-proc.returncode}")
 
 
-def capture(binary, root, device, mode, music, active, t, prefetch):
+class PlaybackMuted(RuntimeError):
+    """The Music application silenced an active recording."""
+
+
+class CaptureVolume:
+    def __init__(self, music, receipt):
+        self.music = music
+        self.receipt = receipt
+        self.last_audible = 75
+
+    def prepare(self):
+        previous = self.music("captureVolume")
+        if previous["level"] > 0 and not previous["muted"]:
+            self.last_audible = previous["level"]
+            return
+        target = {"level": previous["level"] or self.last_audible, "muted": False}
+        atomic_json(self.receipt, {"previous": previous, "target": target})
+        if self.music("captureVolume", expected=previous, target=target) != target:
+            raise MusicTimeout("Music capture volume changed before playback")
+        self.last_audible = target["level"]
+        print(f"Recovered Music capture volume at {self.last_audible} before playback.", flush=True)
+
+    def restore(self):
+        if self.receipt.exists():
+            change = json.loads(self.receipt.read_bytes())
+            current = self.music("captureVolume")
+            if current == change["target"]:
+                if self.music("captureVolume", expected=current, target=change["previous"]) != change["previous"]:
+                    raise MusicTimeout("Music capture volume restoration is pending")
+            self.receipt.unlink()
+
+
+def capture(binary, root, device, mode, music, active, t, prefetch, prepare_volume=None):
     read_fd, write_fd = os.pipe()
     try:
         proc = subprocess.Popen(
@@ -806,6 +838,8 @@ def capture(binary, root, device, mode, music, active, t, prefetch):
         wait_message(b"R", 35)
         receipt = music("preparePlayback", **active, id=t["id"])
         watch_prompt = isinstance(receipt, dict) and receipt.get("watchSharePlay")
+        if prepare_volume:
+            prepare_volume()
         # Music can hold its play Apple event open until its own SharePlay dialog is answered.
         play_request = start_pool.submit(music, "play", **active, id=t["id"])
         next_prompt_check = time.monotonic() + 0.75
@@ -824,7 +858,7 @@ def capture(binary, root, device, mode, music, active, t, prefetch):
 
         wait_message(b"P", 45, starting)
         watch_prompt = False
-        boundary = wait_message(b"DF", max(60, t["seconds"] + 65), prefetch)
+        boundary = wait_message(b"DFM", max(60, t["seconds"] + 65), prefetch)
         if not select.select([read_fd], [], [], 2)[0]:
             raise RuntimeError("recording worker did not finish reporting the track boundary")
         transition = os.read(read_fd, 32).decode("ascii").strip()
@@ -848,6 +882,8 @@ def capture(binary, root, device, mode, music, active, t, prefetch):
             raise RuntimeError("CoreAudio input samples were dropped or capture diagnostics were unavailable")
         if proc.poll() != 0:
             raise RuntimeError("recording worker failed")
+        if boundary == b"M":
+            raise PlaybackMuted("Apple Music muted or playback volume reached zero during capture")
     finally:
         os.close(read_fd)
         try:
@@ -1475,16 +1511,30 @@ def main(argv):
     lockdir = Path.home() / "Library/Application Support/MusicCat"
     source = music("source", name=name)
     library = Library(root, mode, requirements(mode))
+    volume = CaptureVolume(music, lockdir / "capture-volume.json")
+
+    def record(active, track):
+        for attempt in range(2):
+            try:
+                return capture(binary, root, device, mode, music, active, track,
+                               controller.downloads.pump, volume.prepare)
+            except PlaybackMuted:
+                if attempt:
+                    raise
+                print(f"Music muted during {track['id']}. Discarded the take. Restarting from the beginning.", flush=True)
+
     controller = Playlist(
-        root, source, mode, int(batch), music, library,
-        lambda active, t: capture(binary, root, device, mode, music, active, t, controller.downloads.pump),
+        root, source, mode, int(batch), music, library, record,
     )
 
     @contextmanager
     def playback_settings(needed):
         with download_quality(music, lockdir / "download-quality.json", quality if needed else "system"), \
                 manage_autoplay(music, lockdir / "autoplay.json", needed):
-            yield
+            try:
+                yield
+            finally:
+                volume.restore()
 
     try:
         controller.run(playback_settings)
