@@ -414,6 +414,30 @@ recording that is more than 1.25 seconds short, more than 5 seconds long after
 alignment, or effectively silent before any file enters a normal album
 directory.
 
+## Mobile MIDI library
+
+The optional library website reads a Mac's existing `Mcat Library`. It shows
+album covers, searches tracks and performers, and refreshes while the page is
+open. Each track can be downloaded as its original MIDI. For listening, the Mac
+renders the selected MIDI through the installed bBpl piano and sends AAC audio
+to the browser. Playback uses a separate process from the recorder.
+
+Use a Python environment with `mido`, and put `bbpl`, `ffmpeg` and `ffprobe` on
+its `PATH`. From the checkout, start the loopback server and forward it within
+your tailnet with Tailscale Serve.
+
+```sh
+python3 web/library_server.py --library "/path/to/Mcat Library" --port 8787
+# In another terminal
+tailscale serve --bg --tcp=8788 tcp://127.0.0.1:8787
+```
+
+Connect the phone to Tailscale and open `http://<Mac Tailscale IP>:8788/` in
+its browser. The server processes one render at a time and reuses recent
+previews from `~/Library/Caches/org.opusarc.mcat-library/`. It removes the
+temporary WAV after each render. The default preview cache target is 192 MiB.
+The first play of a longer piece can take a minute or more.
+
 ## License
 
 Apache-2.0

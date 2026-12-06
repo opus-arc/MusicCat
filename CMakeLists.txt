@@ -47,6 +47,8 @@ if(BUILD_TESTING)
     add_test(NAME musiccat_processor_tests COMMAND musiccat_processor_tests)
     find_package(Python3 REQUIRED COMPONENTS Interpreter)
     add_test(NAME musiccat_midi_input_tests COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/midi_input_tests.py)
+    add_test(NAME musiccat_library_web_tests COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/library_web_tests.py)
+    set_tests_properties(musiccat_library_web_tests PROPERTIES SKIP_RETURN_CODE 77)
     add_test(NAME musiccat_playlist_tests COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/playlist_tests.py)
     add_test(NAME musiccat_playlist_longrun_tests COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/playlist_longrun_tests.py)
     add_test(NAME musiccat_playlist_cli_tests COMMAND ${Python3_EXECUTABLE} -B

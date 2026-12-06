@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+    <meta name="theme-color" content="#f7f8f5" />
+    <title>Mcat 馆藏</title>
+    <link rel="icon" href="data:," />
+    <link rel="stylesheet" href="/library.css" />
+    <script src="/library.js" defer></script>
+  </head>
+  <body>
+    <svg class="symbols" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+      <defs>
+        <symbol id="i-play" viewBox="0 0 24 24">
+          <path
+            d="M7 4.6a1 1 0 0 1 1.5-.86l12 7.4a1 1 0 0 1 0 1.72l-12 7.4A1 1 0 0 1 7 19.4z"
+            fill="currentColor"
+          />
+        </symbol>
+        <symbol id="i-pause" viewBox="0 0 24 24">
+          <path d="M7 4h4v16H7zm7 0h4v16h-4z" fill="currentColor" />
+        </symbol>
+        <symbol id="i-search" viewBox="0 0 24 24">
+          <g fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round">
+            <circle cx="10.5" cy="10.5" r="6.8" />
+            <path d="m16 16 4.5 4.5" />
+          </g>
+        </symbol>
+        <symbol id="i-next" viewBox="0 0 24 24">
+          <path d="m5 5 11 7-11 7zm12 0h2v14h-2z" fill="currentColor" />
+        </symbol>
+        <symbol id="i-prev" viewBox="0 0 24 24">
+          <path d="m19 5-11 7 11 7zM5 5h2v14H5z" fill="currentColor" />
+        </symbol>
+        <symbol id="i-close" viewBox="0 0 24 24">
+          <path
+            d="m6 6 12 12M18 6 6 18"
+            stroke="currentColor"
+            stroke-width="1.7"
+            stroke-linecap="round"
+          />
+        </symbol>
+        <symbol id="i-back" viewBox="0 0 24 24">
+          <path
+            d="m14.5 5-7 7 7 7"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+          />
+        </symbol>
+        <symbol id="i-note" viewBox="0 0 24 24">
+          <path d="M10 17V6l10-2v11M10 8l10-2" fill="none" stroke="currentColor" stroke-width="2" />
+          <g fill="currentColor">
+            <ellipse cx="7" cy="18" rx="4" ry="3" />
+            <ellipse cx="17" cy="16" rx="4" ry="3" />
+          </g>
+        </symbol>
+      </defs>
+    </svg>
+    <header class="mast">
+      <div class="mast-inner">
+        <a class="brand" href="#/albums" aria-label="Mcat 馆藏首页"
+          ><span class="mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span>Mcat<span
+            class="brand-tail"
+            >Library</span
+          ></a
+        >
+        <nav aria-label="馆藏导航">
+          <a href="#/albums" id="albums-tab">专辑</a><a href="#/tracks" id="tracks-tab">曲目</a>
+        </nav>
+        <span id="sync" class="sync" role="status">连接中</span>
+      </div>
+    </header>
+    <main>
+      <section class="heading">
+        <div>
+          <h1 id="heading">转录馆藏</h1>
+          <p id="summary">正在读取馆藏…</p>
+        </div>
+        <label class="search"
+          ><svg aria-hidden="true"><use href="#i-search" /></svg
+          ><input
+            id="search"
+            type="search"
+            placeholder="搜索专辑、曲目或演奏者"
+            aria-label="搜索专辑、曲目或演奏者"
+        /></label>
+      </section>
+      <div id="content"></div>
+    </main>
+    <aside class="player" id="player" aria-label="bBpl 播放器" hidden>
+      <div class="player-inner">
+        <div class="playing">
+          <div id="p-cover"></div>
+          <div class="now"><strong id="p-title"></strong><span id="p-status" role="status"></span></div>
+        </div>
+        <div class="transport">
+          <button id="prev" class="ico" title="上一首" aria-label="上一首">
+            <svg><use href="#i-prev" /></svg>
+          </button>
+          <button id="toggle" class="ico primary" aria-label="播放">
+            <svg><use href="#i-play" /></svg>
+          </button>
+          <button id="next" class="ico" title="下一首" aria-label="下一首">
+            <svg><use href="#i-next" /></svg>
+          </button>
+        </div>
+        <div class="timeline">
+          <span id="elapsed">0:00</span
+          ><input
+            id="seek"
+            type="range"
+            step="0.1"
+            min="0"
+            max="1"
+            value="0"
+            aria-label="播放进度"
+          /><span id="length">0:00</span
+          ><a id="download" class="download" download aria-label="下载原始 MIDI">下载 MIDI</a>
+        </div>
+        <button id="dismiss" class="ico dismiss" title="关闭播放器" aria-label="关闭播放器">
+          <svg><use href="#i-close" /></svg>
+        </button>
+      </div>
+    </aside>
+    <audio id="audio" preload="none" playsinline></audio>
+  </body>
+</html>
