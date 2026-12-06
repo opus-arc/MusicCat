@@ -768,8 +768,8 @@ def stop_worker(proc):
         raise ControllerRestart(f"recording worker exited on signal {-proc.returncode}")
 
 
-class PlaybackMuted(RuntimeError):
-    """The Music application silenced an active recording."""
+class PlaybackInterrupted(RuntimeError):
+    """Music cut off the audio of the current managed track."""
 
 
 class CaptureVolume:
@@ -858,7 +858,7 @@ def capture(binary, root, device, mode, music, active, t, prefetch, prepare_volu
 
         wait_message(b"P", 45, starting)
         watch_prompt = False
-        boundary = wait_message(b"DFM", max(60, t["seconds"] + 65), prefetch)
+        boundary = wait_message(b"DFMI", max(60, t["seconds"] + 65), prefetch)
         if not select.select([read_fd], [], [], 2)[0]:
             raise RuntimeError("recording worker did not finish reporting the track boundary")
         transition = os.read(read_fd, 32).decode("ascii").strip()
@@ -883,7 +883,9 @@ def capture(binary, root, device, mode, music, active, t, prefetch, prepare_volu
         if proc.poll() != 0:
             raise RuntimeError("recording worker failed")
         if boundary == b"M":
-            raise PlaybackMuted("Apple Music muted or playback volume reached zero during capture")
+            raise PlaybackInterrupted("Music muted")
+        if boundary == b"I":
+            raise PlaybackInterrupted("Music paused or stopped early")
     finally:
         os.close(read_fd)
         try:
@@ -1518,10 +1520,10 @@ def main(argv):
             try:
                 return capture(binary, root, device, mode, music, active, track,
                                controller.downloads.pump, volume.prepare)
-            except PlaybackMuted:
+            except PlaybackInterrupted as error:
                 if attempt:
                     raise
-                print(f"Music muted during {track['id']}. Discarded the take. Restarting from the beginning.", flush=True)
+                print(f"{error} during {track['id']}. Discarded the take. Restarting from the beginning.", flush=True)
 
     controller = Playlist(
         root, source, mode, int(batch), music, library, record,

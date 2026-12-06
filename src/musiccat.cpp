@@ -2192,6 +2192,9 @@ bool run_service(const Config& config, Logger& logger, bool stop_after_first_att
                     std::string boundary = decision.kind == DecisionKind::complete ? "D" : "F";
                     if (decision.kind == DecisionKind::reject && snapshot.inaudible_music_output &&
                         snapshot.state == PlayerState::playing && snapshot.metadata.id == expected_id) boundary = "M";
+                    if (decision.kind == DecisionKind::reject && snapshot.query_ok && snapshot.music_running &&
+                        (snapshot.state == PlayerState::stopped ||
+                         (snapshot.state == PlayerState::paused && snapshot.metadata.id == expected_id))) boundary = "I";
                     if (decision.kind == DecisionKind::complete && snapshot.state == PlayerState::playing &&
                         snapshot.metadata.id != expected_id && snapshot.metadata.id.size() == 16 &&
                         snapshot.metadata.id.find_first_not_of("0123456789ABCDEFabcdef") == std::string::npos) {

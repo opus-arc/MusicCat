@@ -123,8 +123,9 @@ the verified library when Music becomes available.
 For managed playlists, mcat checks Music's own volume after arming the capture
 device. If Music is muted or its volume is zero, mcat restores the last audible
 level seen by the controller. It uses 75/100 when a run starts at zero. If Music
-is silenced during playback, mcat discards that take and retries the same track
-from the beginning. At exit it restores the setting it temporarily changed if
+is silenced, paused, or stopped early during managed playback, mcat discards
+that take and retries the same track from the beginning once before deferring
+it to the playlist queue. At exit it restores the setting it temporarily changed if
 the active setting still matches its override. System output volume is independent.
 To keep Music off the speakers during Loopback capture, enable **Mute when
 capturing** on the Music source. The audio quality check also rejects a continuous

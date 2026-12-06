@@ -640,6 +640,26 @@ class PlaylistTests(unittest.TestCase):
 
 
 class PlaybackStartTests(unittest.TestCase):
+    def test_interruptions_are_reported_for_the_owned_track(self):
+        for signal, message in [("M", "Music muted"), ("I", "Music paused or stopped early")]:
+            with self.subTest(signal=signal), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                worker = root / "worker"
+                worker.write_text(f"#!{sys.executable}\nimport os, sys\nos.write(int(sys.argv[4]), b'RP{signal}S')\n")
+                worker.chmod(0o755)
+                stops = []
+
+                def music(action, **args):
+                    if action == "stop":
+                        stops.append(args)
+                    return "stopped"
+
+                track = {"id": "0123456789ABCDEF", "path": "test", "seconds": 30}
+                with self.assertRaisesRegex(p.PlaybackInterrupted, message):
+                    p.capture(str(worker), root, "device", "m", music, {}, track, lambda: None)
+                self.assertEqual([stop["id"] for stop in stops], [track["id"]] * 2)
+                self.assertFalse(stops[0]["naturalEnd"])
+
     def test_wait_for_confirmed_start_then_accept_an_immediate_boundary(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
