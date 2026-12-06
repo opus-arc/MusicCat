@@ -1,6 +1,7 @@
 #include "album.hpp"
 
 #import <Foundation/Foundation.h>
+#import <AppKit/AppKit.h>
 #include <CommonCrypto/CommonDigest.h>
 #include <array>
 #include <fcntl.h>
@@ -165,6 +166,13 @@ bool shared_release(NSDictionary* doc, NSString* title, NSString* store, NSStrin
         if ([credited caseInsensitiveCompare:artist] != NSOrderedSame) return false;
     return true;
 }
+}
+
+bool set_native_folder_icon(const fs::path& folder, const fs::path& cover) {
+    @autoreleasepool {
+        NSImage* image = [[NSImage alloc] initWithContentsOfFile:ns(cover.string())];
+        return image.isValid && [NSWorkspace.sharedWorkspace setIcon:image forFile:ns(folder.string()) options:0];
+    }
 }
 
 std::string metadata_query(const Metadata& metadata) {

@@ -154,5 +154,29 @@ function run(argv) {
     checkAutoPlay("restore a closed queue panel", {open: false, value: false, changes: 1});
     checkAutoPlay("leave the adjacent mixing switch alone", {open: false, missing: true, value: null, changes: 0});
     checkAutoPlay("preserve an existing dialog", {open: true, dialog: true, value: null, changes: 0});
+    const song = "The Well-Tempered Clavier, Book 1: Prelude and Fugue No. 2 in C Minor, BWV 847";
+    const release = "Bach: The Well-Tempered Clavier, Books 1 & 2", pianist = "タチアーナ・ニコラーエワ";
+    function checkPrefetchError(label, display, expected, local = false) {
+        let clicks = 0;
+        const track = {name: () => song, album: () => release, artist: () => pianist,
+            properties: () => ({persistentID: id, name: song, album: release, class: local ? "fileTrack" : "sharedTrack"}),
+            location: () => { if (local) return "/test/download.m4p"; throw Error("remote"); }};
+        const list = {tracks: {whose: () => () => [track]}};
+        const music = {libraryPlaylists: [list], playlists: {whose: () => () => [list]}};
+        const message = "下载“" + display + "”时发生了问题。发生未知错误(7518)。";
+        const ok = {name: () => "好", enabled: () => true, click: () => { ++clicks; }};
+        const modal = {subrole: () => "AXDialog", buttons: () => [ok], staticTexts: {value: () => [message]}};
+        const app = {windows: () => [modal], frontmost: () => true};
+        const se = {applicationProcesses: {byName: () => app}};
+        const invoke = bridge(name => name === "Music" ? music : se, () => {}, {}, Date);
+        const result = JSON.parse(invoke(["downloadFailure", JSON.stringify({source:pid, ids:[id]})]));
+        if (expected ? (!result || result.id !== id || clicks !== 1) : (result !== null || clicks !== 0))
+            throw Error(label + ": " + JSON.stringify([result, clicks]));
+    }
+    checkPrefetchError("title in a download error", song, true);
+    checkPrefetchError("Music 7518 with title, album and artist", [song, release, pianist].join("/"), true);
+    checkPrefetchError("another performance with the same title", [song, release, "Other pianist"].join("/"), false);
+    checkPrefetchError("a late error after the download completed", [song, release, pianist].join("/"), false, true);
+    checkPrefetchError("unidentified 7518", "", false);
     return "Download confirmation, private playback and track boundary checks passed";
 }

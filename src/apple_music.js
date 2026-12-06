@@ -163,9 +163,16 @@ function run(argv) {
         if (!texts.length) return null;
         const templates = ["There was a problem downloading “%”.", "下载“%”时发生了问题。",
                            "下載「%」時發生問題。", "“%”のダウンロード中に問題が起きました。"];
-        const matches = name => templates.some(t => texts[0].startsWith(t.replace("%", () => name)));
+        const message = texts[0].normalize("NFC");
+        const matches = name => templates.some(t => message.startsWith(t.replace("%", () => name.normalize("NFC"))));
         const emptyName = args.allowBlank !== false && args.ids.length === 1 && matches("") && /[（(]8363[）)]/.test(texts[0]);
-        const failed = args.ids.filter(id => matches(byID(buffer.tracks, id, true).name()) || emptyName);
+        const failed = args.ids.filter(id => {
+            const track = byID(buffer.tracks, id, true), title = track.name();
+            if (emptyName || (title && matches(title))) return true;
+            // Music also identifies a failed transfer by the complete title/album/artist label.
+            const album = track.album(), artist = track.artist();
+            return Boolean(title && album && artist && matches([title, album, artist].join("/")));
+        });
         if (failed.length !== 1) return null;
         // An informational receipt can release a reservation only while that exact track is still remote.
         const status = trackStatus(failed[0]);

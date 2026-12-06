@@ -1246,14 +1246,19 @@ void apply_folder_icon(const std::filesystem::path& folder, const std::filesyste
         if (bytes == static_cast<ssize_t>(sizeof(saved)) && saved[0] == *source && saved[1] == *before)
             return;
     }
-    if (!executable_exists("fileicon")) return;
-    if (run_process({"fileicon", "set", folder.string(), cover.string()}, false).status != 0) {
+    const bool applied = executable_exists("fileicon") &&
+        run_process({"fileicon", "set", folder.string(), cover.string()}, false).status == 0;
+    auto after = installed_icon();
+    if (!applied || !after) {
+        if (set_native_folder_icon(folder, cover)) after = installed_icon();
+        else after.reset();
+    }
+    if (!after) {
         logger.warn("Could not apply the cover to " + folder.string());
         return;
     }
     // The cache is optional on volumes that cannot store extended attributes.
-    const auto after = installed_icon();
-    if (after && file_revision(cover) == source) {
+    if (file_revision(cover) == source) {
         saved = {*source, *after};
         setxattr(folder.c_str(), stamp, saved.data(), sizeof(saved), 0, XATTR_NOFOLLOW);
     }
@@ -1270,6 +1275,7 @@ void keep_midi_cover(const ProcessingJob& job, const std::filesystem::path& midi
                 write_cover(job, cover, logger);
             }
         }
+        apply_folder_icon(midi_folder.parent_path(), cover, logger);
         apply_folder_icon(midi_folder, cover, logger);
     } catch (const std::exception& exception) {
         logger.warn("Could not save MIDI folder artwork for " + job.metadata.title + ": " + exception.what());
@@ -1466,13 +1472,9 @@ void Processor::process(ProcessingJob job) {
     move_file(processed_flac, final_flac);
     move_file(processed_m4a, final_m4a);
 
-    if (has_artwork) {
-        const auto cover = album_folder / "Cover.jpg";
-        if (!std::filesystem::exists(cover)) {
-            write_cover(job, cover, logger_);
-            apply_folder_icon(album_folder, cover, logger_);
-        }
-    }
+    const auto cover = album_folder / "Cover.jpg";
+    if (has_artwork && !std::filesystem::exists(cover)) write_cover(job, cover, logger_);
+    apply_folder_icon(album_folder, cover, logger_);
 
     Artifacts artifacts{{"m4a", final_m4a}, {"flac", final_flac}};
     if (std::filesystem::is_regular_file(album_folder / "Cover.jpg")) artifacts["cover"] = album_folder / "Cover.jpg";

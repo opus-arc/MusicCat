@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(MusicCat VERSION 0.5.6
+project(MusicCat VERSION 0.5.7
     DESCRIPTION "macOS Apple Music recorder with optional MIDI and MusicXML transcription"
     LANGUAGES CXX OBJCXX
 )
@@ -23,7 +23,7 @@ add_library(musiccat_core STATIC
 )
 target_include_directories(musiccat_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_include_directories(musiccat_core PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
-target_link_libraries(musiccat_core PRIVATE "-framework Foundation")
+target_link_libraries(musiccat_core PRIVATE "-framework Foundation" "-framework AppKit")
 set_source_files_properties(src/album.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
 target_compile_options(musiccat_core PRIVATE -Wall -Wextra -Wpedantic)
 

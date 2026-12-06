@@ -141,8 +141,8 @@ in a run, remaining IDs stay in the journal and mcat exits with an error.
 Run `mcat -m` (or `mcat --midi-only`), then play tracks from the beginning.
 Each complete recording passes the same alignment and audio checks as `-r`.
 Transkun writes `Mcat Library/<Album>/midi/<Track>.mid`. Available artwork is
-saved alongside it as `Cover.jpg` and applied as the Finder folder icon when
-`fileicon` is installed. Repeated takes receive numbered filenames.
+saved alongside it as `Cover.jpg`. Both the album folder shown in Mcat Library
+and its `midi` subfolder use that image as their Finder icon. Repeated takes receive numbered filenames.
 
 This mode skips MusicXML and removes its temporary audio after every attempt,
 including interrupted recordings and failed transcriptions. A Transkun error
@@ -159,8 +159,7 @@ the library are preserved. Press Ctrl-C to finish queued transcriptions and exit
   not create empty folders and never prevent FLAC/M4A publication.
 - MusicXML receives the Apple Music title and composer/artist metadata. MIDI
   and MusicXML have no portable album-art attachment field, so `Cover.jpg`
-  remains the artwork source and is applied to the MIDI/score folder icons when
-  `fileicon` is available.
+  remains the artwork source for the album, MIDI and score folder icons in Finder.
 - `mcat --models` reports which optional stages are ready.
 - A missing Loopback-provided capture device is detected before SoX starts and
   now explains that Loopback must be opened before `mcat --test` is retried.
@@ -244,7 +243,7 @@ the library are preserved. Press Ctrl-C to finish queued transcriptions and exit
 - Automation permission for the terminal or host that launches mcat
 - Apple Music song transitions disabled: AutoMix and Crossfade combine adjacent
   tracks and cannot produce isolated, complete per-track recordings
-- Optional: fileicon, used only to apply album artwork as the Finder folder icon
+- Optional: fileicon for Finder icons. MusicCat also supports the native macOS icon API.
 - Transkun CLI on `PATH` is required for `-m` and optional for `-r`.
   Unset `MUSICCAT_DISABLE_TRANSKUN` if it was set to `1` before using `-m`.
 - Optional: `midiscribe`, a separately installed MIDI2ScoreTransformer checkout,
@@ -340,9 +339,8 @@ Archive mode (`-r` or `--record-once`) uses the original MusicCat organization:
 - M4A is the convenient 256 kbit/s AAC listening copy.
 - FLAC is the 24-bit lossless capture used for analysis and DSP work.
 - Both files receive the available Apple Music metadata and embedded artwork.
-- The first cover saved for an album becomes **Cover.jpg**; with fileicon
-  installed it is also applied as the Finder folder icon and the optional MIDI
-  and score folder icons. Standard MIDI and MusicXML have no portable
+- The first cover saved for an album becomes **Cover.jpg** and is also applied to
+  its Finder folder and any MIDI and score folders. Standard MIDI and MusicXML have no portable
   embedded-cover field, so the album `Cover.jpg` remains their artwork source.
 - Name collisions use the same numbered suffix for the M4A and FLAC pair.
 - **.mcat-work** contains only in-flight material. A clean shutdown drains
