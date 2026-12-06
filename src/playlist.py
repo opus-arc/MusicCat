@@ -800,13 +800,13 @@ class CaptureVolume:
             self.receipt.unlink()
 
 
-def capture(binary, root, device, mode, music, active, t, prefetch, prepare_volume=None):
+def capture(binary, root, device, mode, music, active, t, prefetch, prepare_volume=None, source=None):
     read_fd, write_fd = os.pipe()
     try:
-        proc = subprocess.Popen(
-            [binary, "--playlist-worker", mode, t["id"], str(write_fd), str(root), device, t["path"]],
-            pass_fds=(write_fd,),
-        )
+        args = [binary, "--playlist-worker", mode, t["id"], str(write_fd), str(root), device, t["path"]]
+        if source is not None:
+            args.append(source)
+        proc = subprocess.Popen(args, pass_fds=(write_fd,))
     except BaseException:
         os.close(read_fd)
         raise
@@ -910,6 +910,66 @@ DOWNLOAD_TIMEOUT = 300
 
 class DownloadRejected(RuntimeError):
     """Music identified a failed request and confirmed that the track is remote."""
+
+
+class CheckedCaptures:
+    """Only the playlist controller admits a capture or starts its offline worker."""
+
+    def __init__(self, root, source, mode, binary):
+        if not re.fullmatch(r"[0-9a-fA-F]{16}", source) or mode not in ("r", "m"):
+            raise ValueError("invalid checked capture queue")
+        self.root, self.source, self.mode, self.binary = root, source, mode, binary
+        self.directory = root / ".mcat-queues" / (source + "-" + mode + ".captures")
+
+    def queued(self):
+        if self.directory.resolve() != self.directory:
+            raise ValueError("unexpected checked capture directory")
+        if not self.directory.is_dir():
+            return []
+        return sorted(p.name for p in self.directory.iterdir()
+                      if re.fullmatch(r"[0-9a-fA-F]{16}", p.name) and self.ready(p.name))
+
+    def ready(self, ident):
+        if not re.fullmatch(r"[0-9a-fA-F]{16}", ident):
+            raise ValueError("invalid checked capture ID")
+        path = self.directory / ident / "capture.json"
+        if path.resolve() != path:
+            raise ValueError("unexpected checked capture path")
+        return path.is_file()
+
+    def start(self, ident):
+        try:
+            return subprocess.Popen([self.binary, "--finish-capture", self.mode, ident, str(self.root), self.source])
+        except OSError as error:
+            raise ControllerRestart(f"could not start offline processing for {ident}: {error}") from error
+
+    def prepare_resume(self, ident):
+        # The supervisor has retired the previous process session. Release its disposable
+        # converter outputs before checking free space for a new attempt.
+        directory = self.directory / ident
+        for name in ("1.transkun.wav", "1.transkun.mid", "1.metadata.flac", "1.metadata.m4a", "1.midiscribe.musicxml"):
+            (directory / name).unlink(missing_ok=True)
+        try:
+            seconds = json.loads((directory / "capture.json").read_bytes())["seconds"]
+            return seconds if isinstance(seconds, (int, float)) and 0 < seconds < float("inf") else 0
+        except (ValueError, KeyError, TypeError):
+            return 0  # The worker checks the manifest and checksum before it can publish.
+
+    def discard(self, ident):
+        if self.ready(ident):
+            shutil.rmtree(self.directory / ident)
+
+    @staticmethod
+    def wait(proc, pump, deadline):
+        while proc.poll() is None:
+            pump()
+            if time.monotonic() >= deadline:
+                raise ControllerRestart("offline processing timed out; recovering the checked capture")
+            try:
+                proc.wait(timeout=0.25)
+            except subprocess.TimeoutExpired:
+                pass
+        return proc.returncode
 
 
 class DownloadWindow:
@@ -1059,9 +1119,12 @@ class DownloadWindow:
 
 
 class Playlist:
-    def __init__(self, root, source, mode, batch, music, library, recorder):
+    def __init__(self, root, source, mode, batch, music, library, recorder, pipeline=None):
         self.music, self.library, self.record = music, library, recorder
         self.batch = batch
+        self.pipeline = pipeline
+        self.processing = None
+        self.late_retries = []
         self.root = root
         self.path = root / ".mcat-queues" / (source["pid"] + "-" + mode + ".json")
         self.j = (
@@ -1157,11 +1220,15 @@ class Playlist:
         self.j["failures"][ident] = {"attemptsThisRun": self.tries[ident], "reason": str(reason)}
         print(f"Retry at end: {ident}: {reason}", file=sys.stderr, flush=True)
 
-    def wait_for_space(self, track):
+    def wait_for_space(self, track, *, drain=True):
         # Budget for simultaneous capture, the stereo transcription WAV and archive encodes.
         mib = 1024 * 1024
         rate = 512 * 1024 if self.j["mode"] == "m" else 896 * 1024
         needed = 256 * mib + int((track["seconds"] + 30) * rate)
+        if drain and self.processing:
+            other = self.processing["seconds"]
+            if shutil.disk_usage(self.root).free < needed + int((other + 30) * rate):
+                self.finish_processing()
         waiting = False
         while shutil.disk_usage(self.root).free < needed:
             controller_status.send()
@@ -1174,14 +1241,110 @@ class Playlist:
             time.sleep(30)
         if waiting:
             print(f"Disk space restored; continuing {track['id']}.", flush=True)
+        return waiting
 
-    def dispose_list(self):
-        active = self.j["active"]
+    def dispose_list(self, key="active"):
+        active = self.j.get(key)
         if active:
             self.music("stop", **active)
             self.music("delete", **active)
-            self.j["active"] = None
+            self.j[key] = None
             self.save()
+
+    def settle_track(self, ident, active, new_work):
+        if self.library.verify(ident):
+            self.j["failures"].pop(ident, None)
+            try:
+                self.evict(ident, active)
+            except (RuntimeError, subprocess.SubprocessError) as error:
+                self.j["failures"][ident] = {"stage": "removeDownload", "reason": str(error)}
+                self.save()
+                raise
+            if new_work and ident not in self.j["owned"]:
+                controller_status.send(b".")
+        elif ident not in self.last_error:
+            self.failed(ident, "required recording artifacts missing or damaged")
+        self.save()
+
+    def start_processing(self, ident, store, seconds, active):
+        self.j["processing"] = {"id": ident, "catalog": store, "seconds": seconds}
+        self.save()
+        self.wait_for_space({"id": ident, "seconds": seconds}, drain=False)
+        self.processing = dict(self.j["processing"], active=active, proc=self.pipeline.start(ident),
+                               deadline=time.monotonic() + 4 * 3600)
+
+    def finish_processing(self):
+        job = self.processing
+        if job is None:
+            return
+        ident = job["id"]
+        for attempt in range(2):
+            status = self.pipeline.wait(job["proc"], self.downloads.pump, job["deadline"])
+            self.library.refresh(force=True)
+            if self.library.verify(ident, rebuild=True):
+                self.library.identify(ident, job["catalog"], recorded=True)
+                break
+            if self.wait_for_space(job, drain=False):
+                raise ControllerRestart(f"space restored; resuming checked audio for {ident}")
+            if attempt == 0:
+                print(f"Retrying offline processing from checked audio: {ident} (exit {status})", flush=True)
+                job.update(proc=self.pipeline.start(ident), deadline=time.monotonic() + 4 * 3600)
+            else:
+                self.failed(ident, f"checked audio did not produce verified files after two conversions (exit {status})")
+        # The immutable source remains available across controller exits and during both attempts.
+        # A persistently bad take goes through the ordinary fresh-recording retry queue.
+        if job["active"] is not None:
+            try:
+                self.settle_track(ident, job["active"], True)
+            except (RuntimeError, subprocess.SubprocessError) as error:
+                raise ControllerRestart(f"checked capture cleanup for {ident}: {error}") from error
+        self.pipeline.discard(ident)
+        self.processing = None
+        self.j.pop("processing", None)
+        self.save()
+        if job["active"] is not None and self.j.get("retiring"):
+            try:
+                self.finish_retiring()
+            except (RuntimeError, subprocess.SubprocessError) as error:
+                raise ControllerRestart(f"could not finish the previous buffer: {error}") from error
+
+    def audit_batch(self, ids):
+        for ident in ids:
+            if ident not in self.j["failures"] and not self.library.verify(ident):
+                self.failed(ident, "recording changed before the final buffer check")
+
+    def finish_retiring(self):
+        old = self.j["retiring"]
+        self.audit_batch([i for i in old["order"] if i not in old.get("deferred", [])])
+        for ident in old["order"]:
+            if ident in self.j["owned"] and self.library.verify(ident):
+                self.settle_track(ident, old, True)
+            if ident in self.j["failures"] and self.tries.get(ident, 0) < 3:
+                self.late_retries.append(ident)
+        self.dispose_list("retiring")
+
+    def recover_captures(self):
+        if not self.pipeline:
+            return
+        saved = self.j.get("processing") or {}
+        for ident in self.pipeline.queued():
+            self.library.refresh(force=True)
+            if self.library.verify(ident, rebuild=True):
+                self.pipeline.discard(ident)
+                continue
+            print(f"Resuming verified audio without playback: {ident}", flush=True)
+            hint = saved if saved.get("id") == ident else {}
+            seconds = self.pipeline.prepare_resume(ident)
+            self.start_processing(ident, hint.get("catalog"), seconds, None)
+            self.finish_processing()
+        self.j.pop("processing", None)
+        old = self.j.get("retiring")
+        if old:
+            if self.music("members", **old) == old["order"]:
+                self.finish_retiring()
+            else:
+                # Recreate a buffer through the usual resume path for any remaining owned downloads.
+                self.dispose_list("retiring")
 
     @staticmethod
     def file_identity(path):
@@ -1295,6 +1458,9 @@ class Playlist:
                          and (unresolved(i) or not self.library.verify(i))])
         deferred = []
         for ident in batch_ids:
+            if self.processing and (self.processing["proc"].poll() is not None or self.batch == 1
+                                    or self.processing["id"] == ident):
+                self.finish_processing()
             valid = self.library.verify(ident, rebuild=True)
             cleanup_pending = ident in self.j["owned"]
             if not valid and ident in self.library.local_errors:
@@ -1307,17 +1473,30 @@ class Playlist:
             else:
                 try:
                     track = window.take(ident)
+                    if track is None and self.processing:
+                        self.finish_processing()
+                        track = window.take(ident)
                     if track is None:  # A failed or unconfirmed transfer still occupies the last slot.
                         deferred.append(ident)
                         window.retire(ident)
                         continue
                     store = catalog_song_id(track)
+                    if self.processing and store and store == self.processing["catalog"]:
+                        self.finish_processing()
                     if not self.library.verify(ident):
                         if self.library.identify(ident, store):
                             print(f"Reused catalog recording {store}: {ident}", flush=True)
                         else:
-                            self.wait_for_space(track)
-                            self.record(active, track)
+                            if not self.pipeline or not self.pipeline.ready(ident):
+                                self.wait_for_space(track)
+                                self.record(active, track)
+                            if self.pipeline and self.pipeline.ready(ident):
+                                # Music is stopped at the boundary. Release the previous verified
+                                # download here, then run this take alongside the following capture.
+                                window.retire(ident)
+                                self.finish_processing()
+                                self.start_processing(ident, store, track["seconds"], active)
+                                continue
                             self.library.refresh(force=True)
                             self.library.identify(ident, store, recorded=True)
                 except (RuntimeError, subprocess.SubprocessError) as error:
@@ -1326,27 +1505,17 @@ class Playlist:
                         window.retire(ident)
                         self.save()
                         continue
-            if self.library.verify(ident):
-                self.j["failures"].pop(ident, None)
-                try:
-                    self.evict(ident, active)
-                except (RuntimeError, subprocess.SubprocessError) as error:
-                    self.j["failures"][ident] = {"stage": "removeDownload", "reason": str(error)}
-                    self.save()
-                    raise
-                if (not valid or cleanup_pending) and ident not in self.j["owned"]:
-                    controller_status.send(b".")
-            elif ident not in self.last_error:
-                self.failed(ident, "required recording artifacts missing or damaged")
-            self.save()
+            self.settle_track(ident, active, not valid or cleanup_pending)
             window.retire(ident)
 
-        # Recheck the complete batch, including tracks whose downloads have already been removed.
-        for ident in batch_ids:
-            if ident not in deferred and ident not in self.last_error and not self.library.verify(ident):
-                self.failed(ident, "recording changed before the final buffer check")
-        self.save()
-        self.dispose_list()
+        if self.processing and self.processing["active"] == active and ahead:
+            self.j["retiring"] = dict(active, deferred=deferred)
+            self.j["active"] = None
+            self.save()
+        else:
+            self.finish_processing()
+            self.audit_batch([i for i in batch_ids if i not in deferred])
+            self.dispose_list()
         return deferred
 
     def run(self, quality_scope=lambda needed: nullcontext()):
@@ -1365,6 +1534,8 @@ class Playlist:
         resume_batch = []
         if active:
             self.music("stop", **active)
+        self.recover_captures()
+        if active:
             members = self.music("members", **active)
             # Older journals only have the pending order. A partially filled or changed list is rebuilt.
             expected = active.get("order", self.j["pending"][:len(members)])
@@ -1401,8 +1572,12 @@ class Playlist:
 
 
     def process_batches(self, pending, resume_batch):
+        promoted = set()
         while pending or resume_batch:
             free = self.batch - len(self.j["owned"])
+            if not resume_batch and self.processing and free <= 0 and not any(i in self.j["owned"] for i in pending):
+                self.finish_processing()
+                free = self.batch - len(self.j["owned"])
             reuse = None
             if resume_batch:
                 ids, resume_batch = resume_batch, []
@@ -1418,6 +1593,14 @@ class Playlist:
             else:
                 # A native transfer can finish after its timeout and occupy a slot for days.
                 ids = self.downloads.late_downloads(pending)
+                if self.pipeline and self.batch > 1 and free <= 1:
+                    # A failed take can otherwise monopolize the lookahead slot for an entire playlist.
+                    for i, claim in self.j["owned"].items():
+                        if (i in pending and i not in ids and i not in promoted and claim.get("path")
+                                and i in self.j["failures"] and self.tries.get(i, 0) < 2):
+                            ids.append(i)
+                            promoted.add(i)
+                            break
                 for ident in ids:
                     pending.remove(ident)
                 ids.extend(pending.popleft() for _ in range(min(self.batch - len(ids), len(pending))))
@@ -1426,11 +1609,13 @@ class Playlist:
             self.last_error.clear()
             deferred = self.run_batch(ids, list(islice(pending, self.batch)), reuse) or []
             pending.extendleft(reversed(deferred))
-            for i in ids:
-                if i not in deferred and i in self.j["failures"] and self.tries.get(i, 0) < 3:
+            for i in dict.fromkeys(ids + self.late_retries):
+                if i not in deferred and i in self.j["failures"] and self.tries.get(i, 0) < 3 and i not in pending:
                     pending.append(i)
+            self.late_retries.clear()
             self.j["pending"] = list(pending)
             self.save()
+        self.finish_processing()
 
 
 @contextmanager
@@ -1519,14 +1704,14 @@ def main(argv):
         for attempt in range(2):
             try:
                 return capture(binary, root, device, mode, music, active, track,
-                               controller.downloads.pump, volume.prepare)
+                               controller.downloads.pump, volume.prepare, source["pid"])
             except PlaybackInterrupted as error:
                 if attempt:
                     raise
                 print(f"{error} during {track['id']}. Discarded the take. Restarting from the beginning.", flush=True)
 
     controller = Playlist(
-        root, source, mode, int(batch), music, library, record,
+        root, source, mode, int(batch), music, library, record, CheckedCaptures(root, source["pid"], mode, binary),
     )
 
     @contextmanager

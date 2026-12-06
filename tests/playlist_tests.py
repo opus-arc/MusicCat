@@ -97,6 +97,47 @@ class CaptureLedger:
         self.done.add(ident)
 
 
+class StagedTakes:
+    """An offline worker that stays busy until the controller explicitly joins it."""
+
+    def __init__(self, ledger):
+        self.ledger = ledger
+        self.files = set()
+        self.worker = None
+        self.conversions = []
+        self.failures = {}
+
+    def ready(self, ident):
+        return ident in self.files
+
+    def queued(self):
+        return sorted(self.files)
+
+    def prepare_resume(self, ident):
+        return 12
+
+    def start(self, ident):
+        assert self.worker is None and ident in self.files
+        self.worker = ident
+        self.conversions.append(ident)
+        return self
+
+    def poll(self):
+        return None
+
+    def wait(self, proc, pump, deadline):
+        assert proc is self
+        ident, self.worker = self.worker, None
+        if self.failures.get(ident, 0):
+            self.failures[ident] -= 1
+            return 1
+        self.ledger.done.add(ident)
+        return 0
+
+    def discard(self, ident):
+        self.files.remove(ident)
+
+
 class PlaylistTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -124,6 +165,113 @@ class PlaylistTests(unittest.TestCase):
             self.ledger,
             self.ledger.record,
         )
+
+    def test_offline_work_overlaps_next_capture_in_order_across_buffers(self):
+        ids = ["a", "b", "c", "d", "e"]
+        c = self.controller(ids)
+        stages = c.pipeline = StagedTakes(self.ledger)
+        overlap = []
+        def record(active, track):
+            ident = track["id"]
+            overlap.append((ident, stages.worker))
+            self.assertIn(ident, self.music.paths)
+            self.assertLessEqual(len(stages.files), 1)
+            stages.files.add(ident)
+        c.record = record
+        c.run()
+        self.assertEqual(overlap, list(zip(ids, [None, *ids[:-1]])))
+        self.assertEqual(stages.conversions, ids)
+        self.assertEqual(self.music.removed, ids)
+        self.assertLessEqual(self.music.max_owned, 2)
+        self.assertFalse(stages.files or self.music.buffers or c.j["owned"] or c.j["pending"])
+
+    def test_interrupted_overlap_resumes_both_checked_takes_without_playback(self):
+        ids = ["a", "b", "c"]
+        c = self.controller(ids)
+        stages = c.pipeline = StagedTakes(self.ledger)
+        calls = []
+        def record(active, track):
+            ident = track["id"]
+            calls.append(ident)
+            stages.files.add(ident)
+            if ident == "b":
+                raise KeyboardInterrupt()
+        c.record = record
+        with self.assertRaises(KeyboardInterrupt):
+            c.run()
+        self.assertEqual(stages.files, {"a", "b"})
+        self.assertEqual(self.music.removed, [])
+        stages.worker = None  # The private process session has been retired.
+        resumed = self.controller(ids)
+        resumed.pipeline, resumed.record = stages, record
+        resumed.run()
+        self.assertEqual(calls, ids)
+        self.assertEqual(self.music.removed, ids)
+        self.assertEqual(stages.files, set())
+
+    def test_failed_conversion_reuses_audio_then_requeues_at_tail(self):
+        ids = ["a", "b", "c", "d"]
+        c = self.controller(ids)
+        stages = c.pipeline = StagedTakes(self.ledger)
+        stages.failures["b"] = 2
+        recorded = []
+        def record(active, track):
+            ident = track["id"]
+            recorded.append(ident)
+            stages.files.add(ident)
+        c.record = record
+        c.run()
+        self.assertEqual(sorted(recorded), ["a", "b", "b", "c", "d"])
+        self.assertEqual(stages.conversions.count("b"), 3)
+        self.assertEqual(set(self.music.removed), set(ids))
+        self.assertFalse(stages.files or self.music.buffers or c.j["failures"])
+
+    def test_resume_after_crossing_buffers_preserves_previous_native_list(self):
+        ids = ["a", "b", "c", "d"]
+        stages = StagedTakes(self.ledger)
+        c = self.controller(ids)
+        c.pipeline = stages
+        calls = []
+        def record(active, track):
+            ident = track["id"]
+            stages.files.add(ident)
+            calls.append(ident)
+            if ident == "c":
+                raise KeyboardInterrupt()
+        c.record = record
+        with self.assertRaises(KeyboardInterrupt):
+            c.run()
+        snapshot = json.loads(c.path.read_bytes())
+        self.assertEqual(snapshot["retiring"]["order"], ids[:2])
+        self.assertEqual(snapshot["active"]["order"], ids[2:])
+        self.assertEqual(stages.files, {"b", "c"})
+        stages.worker = None
+        resumed = self.controller(ids)
+        resumed.record, resumed.pipeline = record, stages
+        resumed.run()
+        self.assertEqual(calls, ids)
+        self.assertEqual(self.music.removed, ids)
+        self.assertFalse(stages.files or self.music.buffers)
+
+    def test_single_slot_and_duplicate_catalog_recording(self):
+        c = self.controller(["a", "b", "c"], 1)
+        stages = c.pipeline = StagedTakes(self.ledger)
+        calls = []
+        def record(active, track):
+            self.assertIsNone(stages.worker)
+            calls.append(track["id"])
+            stages.files.add(track["id"])
+        def identify(ident, store, *, recorded=False):
+            if not recorded and ident == "b" and "a" in self.ledger.done and store == "same-performance":
+                self.ledger.done.add(ident)
+                return True
+            return False
+        self.ledger.identify, c.record = identify, record
+        with patch.object(p, "catalog_song_id", return_value="same-performance"):
+            c.run()
+        self.assertEqual(calls, ["a", "c"])
+        self.assertEqual(self.music.max_owned, 1)
+        self.assertEqual(self.music.removed, ["a", "b", "c"])
 
     def test_order_retries_bounds_and_preexisting_downloads(self):
         asset = self.root / "already.wav"

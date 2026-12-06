@@ -220,6 +220,62 @@ void test_midi_only(const std::filesystem::path& root, const std::filesystem::pa
             "the credited album artist distinguishes releases when Music has no store ID");
 }
 
+void test_checked_capture(const std::filesystem::path& root, const std::filesystem::path& sample,
+                          const std::filesystem::path& cover, musiccat::Logger& logger) {
+    namespace fs = std::filesystem;
+    const std::string ident = "1234567890ABCDEF";
+    for (const auto mode : {musiccat::RecordingMode::midi_only, musiccat::RecordingMode::archive}) {
+        const bool midi = mode == musiccat::RecordingMode::midi_only;
+        musiccat::Config config{root / (midi ? "queued-midi" : "queued-archive"), "unused", mode};
+        const auto work = config.output / ".mcat-work" / "playlist-1" / "take-1";
+        const auto queued = config.output / ".mcat-queues" / "pending" / ident;
+        const auto album = config.output / "Mcat Library" / "Queue test";
+        fs::create_directories(work);
+        musiccat::ProcessingJob job;
+        job.metadata.id = ident;
+        job.metadata.album = "Queue test";
+        job.metadata.title = "Movement";
+        job.metadata.artist = "Pianist";
+        job.metadata.duration_seconds = 4;
+        job.metadata.catalog_details_json = R"({"trackId":12345})";
+        job.raw_flac = work / "1.flac";
+        job.artwork = work / "1.artwork.jpg";
+        fs::copy_file(sample, job.raw_flac);
+        fs::copy_file(cover, *job.artwork);
+        job.candidate_complete = true;
+        job.leading_trim_seconds = 0.0;
+        job.checkpoint = queued;
+        musiccat::Processor capture(config, logger);
+        capture.enqueue(std::move(job));
+        capture.finish();
+        require(!fs::exists(work) && fs::exists(queued / "capture.json") && !fs::exists(album),
+                "checked capture is durable outside the recorder scratch directory before conversion");
+        bool refused = false;
+        try { musiccat::finish_checked_capture(config, queued, "OTHER", logger); }
+        catch (const std::exception&) { refused = true; }
+        require(refused, "verify the take identity before converting");
+        musiccat::finish_checked_capture(config, queued, ident, logger);
+        const auto result = read_file(album / "album.json");
+        require(result.find("Pianist") != std::string::npos && result.find("12345") != std::string::npos &&
+                fs::is_regular_file(album / "midi" / "Movement.mid"), "recover metadata and validated output");
+        require(fs::is_regular_file(midi ? album / "midi" / "Cover.jpg" : album / "Cover.jpg"),
+                "the recovered take retains its cover");
+        if (midi) require(!fs::exists(album / "flac") && !fs::exists(album / "Movement.m4a"), "MIDI-only archive");
+        else fs::remove(album / "Movement.m4a"); // Interrupt publication after the FLAC is visible.
+        musiccat::finish_checked_capture(config, queued, ident, logger);
+        require(!fs::exists(album / "midi" / "Movement (1).mid") &&
+                !fs::exists(album / "flac" / "Movement (1).flac") && !fs::exists(album / "Movement (1).m4a") &&
+                (midi || fs::is_regular_file(album / "Movement.m4a")),
+                "replaying a checked take completes missing outputs and reuses its published files");
+        require(read_file(album / "album.json") == result, "replay preserves one indexed take");
+        std::ofstream(queued / "1.flac", std::ios::app) << "corrupt";
+        refused = false;
+        try { musiccat::finish_checked_capture(config, queued, ident, logger); }
+        catch (const std::exception&) { refused = true; }
+        require(refused, "a changed checked recording cannot produce another publication");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -410,6 +466,7 @@ int main() {
             "publish optional Transkun MIDI only after a successful conversion");
     require(std::filesystem::is_regular_file(album / "score" / "Optional Model Track.musicxml"),
             "publish optional midiscribe MusicXML only after a successful conversion");
+    test_checked_capture(root, source, album / "Cover.jpg", logger);
     test_midi_only(root, source, fake_bin, logger);
     setenv("PATH", old_path.c_str(), 1);
     setenv("MUSICCAT_DISABLE_TRANSKUN", "1", 1);

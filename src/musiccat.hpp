@@ -15,7 +15,7 @@
 
 namespace musiccat {
 
-inline constexpr const char* kVersion = "0.5.12";
+inline constexpr const char* kVersion = "0.5.13";
 
 struct Metadata {
     std::string id;
@@ -150,6 +150,7 @@ struct ProcessingJob {
 
     Metadata metadata;
     std::filesystem::path raw_flac;
+    std::filesystem::path checkpoint;
     std::optional<std::filesystem::path> artwork;
     std::future<Enrichment> enrichment;
     bool candidate_complete = false;
@@ -201,7 +202,9 @@ void preflight(const Config& config, Logger& logger, bool probe_device,
 std::optional<std::string> capture_input_issue(const std::filesystem::path& diagnostics);
 bool run_service(const Config& config, Logger& logger, bool stop_after_first_attempt = false,
                  const std::string& expected_id = {}, int ready_fd = -1,
-                 const std::string& downloaded_path = {});
+                 const std::string& downloaded_path = {}, const std::filesystem::path& checkpoint = {});
+void finish_checked_capture(const Config& config, const std::filesystem::path& checkpoint,
+                            const std::string& id, Logger& logger);
 void run_playlist(const Config& config, Logger& logger, const std::string& name, int batch_size, const std::string& quality);
 void run_diagnostics(const Config& config, Logger& logger);
 

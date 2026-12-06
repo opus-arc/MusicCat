@@ -46,21 +46,42 @@ bool select_action(CliOptions& options, Action action,
     return true;
 }
 
+bool persistent_id(std::string_view value) {
+    return value.size() == 16 && value.find_first_not_of("0123456789ABCDEFabcdef") == std::string_view::npos;
+}
+
+std::filesystem::path capture_directory(const musiccat::Config& config, const std::string& source,
+                                        const std::string& track) {
+    if (!persistent_id(source) || !persistent_id(track)) throw std::runtime_error("invalid capture identity");
+    const auto suffix = config.mode == musiccat::RecordingMode::midi_only ? "-m.captures" : "-r.captures";
+    const auto path = std::filesystem::canonical(config.output) / ".mcat-queues" / (source + suffix) / track;
+    if (std::filesystem::weakly_canonical(path) != path) throw std::runtime_error("unexpected capture directory");
+    return path;
+}
+
 int cli_entry(int argc, char* argv[]) {
     CliOptions options;
-    if ((argc == 7 || argc == 8) && std::string_view(argv[1]) == "--playlist-worker") {
+    if (argc == 6 && std::string_view(argv[1]) == "--finish-capture") {
+        const std::string_view mode = argv[2];
+        if (mode != "m" && mode != "r") throw std::runtime_error("invalid processing mode");
+        musiccat::Config config{argv[4], {}, mode == "m" ? musiccat::RecordingMode::midi_only : musiccat::RecordingMode::archive};
+        musiccat::Logger logger(musiccat::log_path());
+        musiccat::finish_checked_capture(config, capture_directory(config, argv[5], argv[3]), argv[3], logger);
+        return EXIT_SUCCESS;
+    }
+    if (argc >= 7 && argc <= 9 && std::string_view(argv[1]) == "--playlist-worker") {
         const std::string_view mode = argv[2], id = argv[3];
         const int fd = positive_number(argv[4]);
         struct stat s{};
-        if ((mode != "m" && mode != "r") || id.size() != 16 ||
-            id.find_first_not_of("0123456789ABCDEFabcdef") != std::string_view::npos ||
+        if ((mode != "m" && mode != "r") || !persistent_id(id) ||
             fd <= 2 || fstat(fd, &s) != 0 || !S_ISFIFO(s.st_mode))
             throw std::runtime_error("invalid playlist worker arguments");
         if (fcntl(fd, F_SETFD, FD_CLOEXEC) == -1) throw std::runtime_error("cannot configure playlist pipe");
         std::signal(SIGPIPE, SIG_IGN);
         musiccat::Config config{argv[5], argv[6], mode == "m" ? musiccat::RecordingMode::midi_only : musiccat::RecordingMode::archive};
         musiccat::Logger logger(musiccat::log_path());
-        return musiccat::run_service(config, logger, true, std::string(id), fd, argc == 8 ? argv[7] : "")
+        const auto checkpoint = argc == 9 ? capture_directory(config, argv[8], argv[3]) : std::filesystem::path{};
+        return musiccat::run_service(config, logger, true, std::string(id), fd, argc >= 8 ? argv[7] : "", checkpoint)
             ? EXIT_SUCCESS : EX_TEMPFAIL;
     }
 

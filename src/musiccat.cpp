@@ -1186,15 +1186,11 @@ bool has_complete_midi_tracks(const std::filesystem::path& file) {
     return tracks > 0 && input.tellg() == end;
 }
 
-struct MidiArtifact {
-    std::filesystem::path path;
-    std::string input;
-};
-
-std::optional<MidiArtifact> transcribe_midi(
+std::optional<PublishedFile> transcribe_midi(
     const ProcessingJob& job, const std::filesystem::path& audio, const std::filesystem::path& midi_folder,
     const std::string& name, Logger& logger, double leading_trim = 0.0,
     std::optional<double> target_duration = std::nullopt) {
+    if (auto saved = previous_publication(job, "midi", midi_folder)) return saved;
     auto wav = job.raw_flac;
     wav.replace_extension(".transkun.wav");
     auto midi = job.raw_flac;
@@ -1238,9 +1234,11 @@ std::optional<MidiArtifact> transcribe_midi(
     for (int take = 0; take < 10000; ++take) {
         const auto stem = take == 0 ? name : name + " (" + std::to_string(take) + ")";
         const auto destination = midi_folder / (stem + ".mid");
+        if (std::filesystem::exists(destination)) continue;
+        remember_publication(job, "midi", midi, destination, settings);
         if (publish_if_absent(midi, destination)) {
             logger.info("MIDI transcription: " + destination.string());
-            return MidiArtifact{destination, settings};
+            return PublishedFile{destination, settings};
         }
     }
     throw std::runtime_error("cannot allocate a MIDI filename for " + name);
@@ -1324,6 +1322,8 @@ void keep_midi_cover(const ProcessingJob& job, const std::filesystem::path& midi
 
 std::optional<std::filesystem::path> transcribe_score(const ProcessingJob& job, const std::filesystem::path& midi,
                       const std::filesystem::path& album, const std::string& name, Logger& logger) {
+    const auto folder = album / "score";
+    if (auto saved = previous_publication(job, "score", folder)) return saved->path;
     const char* disabled = std::getenv("MUSICCAT_DISABLE_MIDISCRIBE");
     if (!disabled) disabled = std::getenv("MUSICCAT_DISABLE_MIDI2SCORE");
     if ((disabled && std::string_view(disabled) == "1") || !executable_exists("midiscribe")) return std::nullopt;
@@ -1339,9 +1339,9 @@ std::optional<std::filesystem::path> transcribe_score(const ProcessingJob& job, 
         if (!std::filesystem::is_regular_file(score) || std::filesystem::file_size(score) == 0) {
             throw std::runtime_error("midiscribe did not create a MusicXML file");
         }
-        const auto folder = album / "score";
         std::filesystem::create_directories(folder);
         const auto destination = unique_path(folder / (name + ".musicxml"));
+        remember_publication(job, "score", score, destination);
         move_file(score, destination);
         apply_folder_icon(folder, album / "Cover.jpg", logger);
         logger.info("Score transcription: " + destination.string());
@@ -1352,7 +1352,119 @@ std::optional<std::filesystem::path> transcribe_score(const ProcessingJob& job, 
     }
 }
 
+void publish_capture(const Config& config, const ProcessingJob& job, Logger& logger,
+                     double leading_trim, double target_duration) {
+    const auto album_folder = recording_album_folder(config, job.metadata);
+    const std::string requested_name = sanitize_component(job.metadata.title);
+    const auto midi_folder = album_folder / "midi";
+    if (config.mode == RecordingMode::midi_only) {
+        if (auto midi = transcribe_midi(job, job.raw_flac, midi_folder, requested_name, logger, leading_trim, target_duration)) {
+            keep_midi_cover(job, midi_folder, logger);
+            Artifacts artifacts{{"midi", midi->path}};
+            const auto cover = midi_folder / "Cover.jpg";
+            if (std::filesystem::is_regular_file(cover)) artifacts["cover"] = cover;
+            save_album(config, album_folder, job.metadata, artifacts, job.artwork.has_value() || artifacts.contains("cover"), midi->input);
+        }
+        return;
+    }
+
+    const auto flac_folder = album_folder / "flac";
+    std::filesystem::create_directories(flac_folder);
+
+    const auto saved_flac = previous_publication(job, "flac", flac_folder);
+    const auto saved_m4a = previous_publication(job, "m4a", album_folder);
+    std::string final_name = requested_name;
+    for (int suffix = 0; ; ++suffix) {
+        if (suffix > 0) final_name = requested_name + " (" + std::to_string(suffix) + ")";
+        const auto m4a = album_folder / (final_name + ".m4a");
+        const auto flac = flac_folder / (final_name + ".flac");
+        if ((!std::filesystem::exists(m4a) || (saved_m4a && saved_m4a->path == m4a)) &&
+            (!std::filesystem::exists(flac) || (saved_flac && saved_flac->path == flac))) break;
+    }
+
+    const auto processed_flac = job.raw_flac.parent_path() / (job.raw_flac.stem().string() + ".metadata.flac");
+    const auto processed_m4a = job.raw_flac.parent_path() / (job.raw_flac.stem().string() + ".metadata.m4a");
+    const auto final_flac = flac_folder / (final_name + ".flac");
+    const auto final_m4a = album_folder / (final_name + ".m4a");
+    const bool write_flac = !saved_flac || saved_flac->path != final_flac;
+    const bool write_m4a = !saved_m4a || saved_m4a->path != final_m4a;
+    const bool has_artwork = job.artwork && std::filesystem::is_regular_file(*job.artwork);
+
+    std::vector<std::string> flac_args = {"ffmpeg", "-v", "error", "-y"};
+    if (leading_trim > 0.0) flac_args.insert(flac_args.end(), {"-ss", std::to_string(leading_trim)});
+    flac_args.insert(flac_args.end(), {"-i", job.raw_flac.string()});
+    if (has_artwork) {
+        flac_args.insert(flac_args.end(), {"-i", job.artwork->string(), "-map", "0:a:0", "-map", "1:v:0"});
+    } else {
+        flac_args.insert(flac_args.end(), {"-map", "0:a:0"});
+    }
+    flac_args.insert(flac_args.end(), {"-t", std::to_string(target_duration)});
+    flac_args.insert(flac_args.end(), {"-c:a", "flac"});
+    if (has_artwork) flac_args.insert(flac_args.end(), {"-c:v", "mjpeg", "-disposition:v:0", "attached_pic"});
+    append_metadata(flac_args, job.metadata);
+    flac_args.push_back(processed_flac.string());
+    if (write_flac) run_process(flac_args);
+
+    std::vector<std::string> m4a_args = {"ffmpeg", "-v", "error", "-y"};
+    if (leading_trim > 0.0) m4a_args.insert(m4a_args.end(), {"-ss", std::to_string(leading_trim)});
+    m4a_args.insert(m4a_args.end(), {"-i", job.raw_flac.string()});
+    if (has_artwork) {
+        m4a_args.insert(m4a_args.end(), {"-i", job.artwork->string(), "-map", "0:a:0", "-map", "1:v:0"});
+    } else {
+        m4a_args.insert(m4a_args.end(), {"-map", "0:a:0"});
+    }
+    m4a_args.insert(m4a_args.end(), {"-t", std::to_string(target_duration)});
+    m4a_args.insert(m4a_args.end(), {"-c:a", "aac", "-b:a", "256k"});
+    if (has_artwork) m4a_args.insert(m4a_args.end(), {"-c:v", "mjpeg", "-disposition:v:0", "attached_pic"});
+    append_metadata(m4a_args, job.metadata);
+    m4a_args.push_back(processed_m4a.string());
+    if (write_m4a) run_process(m4a_args);
+    if (write_flac) {
+        remember_publication(job, "flac", processed_flac, final_flac);
+        if (!publish_if_absent(processed_flac, final_flac)) throw std::runtime_error("archive FLAC path already in use");
+        remove_temporary_file(processed_flac, logger);
+    }
+    if (write_m4a) {
+        remember_publication(job, "m4a", processed_m4a, final_m4a);
+        if (!publish_if_absent(processed_m4a, final_m4a)) throw std::runtime_error("archive M4A path already in use");
+        remove_temporary_file(processed_m4a, logger);
+    }
+
+    const auto cover = album_folder / "Cover.jpg";
+    if (has_artwork && !std::filesystem::exists(cover)) write_cover(job, cover, logger);
+    apply_folder_icon(album_folder, cover, logger);
+
+    Artifacts artifacts{{"m4a", final_m4a}, {"flac", final_flac}};
+    std::string midi_input;
+    if (std::filesystem::is_regular_file(album_folder / "Cover.jpg")) artifacts["cover"] = album_folder / "Cover.jpg";
+    if (transkun_available()) {
+        try {
+            const auto midi = transcribe_midi(job, final_flac, midi_folder, final_name, logger);
+            if (midi) {
+                artifacts["midi"] = midi->path;
+                midi_input = midi->input;
+                apply_folder_icon(midi_folder, album_folder / "Cover.jpg", logger);
+                if (auto score = transcribe_score(job, midi->path, album_folder, final_name, logger)) artifacts["score"] = *score;
+            }
+        } catch (const std::exception& exception) {
+            logger.warn("Optional Transkun transcription failed: " + std::string(exception.what()));
+        }
+    }
+
+    save_album(config, album_folder, job.metadata, artifacts, has_artwork || artifacts.contains("cover"), midi_input);
+    logger.info("Saved: " + final_m4a.string());
+    logger.info("Lossless archive: " + final_flac.string());
+}
+
 } // namespace
+
+void finish_checked_capture(const Config& config, const std::filesystem::path& checkpoint,
+                            const std::string& id, Logger& logger) {
+    double leading_trim = 0.0, target_duration = 0.0;
+    auto job = load_checked_capture(config, checkpoint, id, leading_trim, target_duration);
+    logger.info("Processing queued audio: " + id + " " + job.metadata.title);
+    publish_capture(config, job, logger, leading_trim, target_duration);
+}
 
 void Processor::process(ProcessingJob job) {
     const bool midi_only = config_.mode == RecordingMode::midi_only;
@@ -1453,97 +1565,18 @@ void Processor::process(ProcessingJob job) {
     logger_.info("Audio QC: " + std::to_string(effective_duration) + " s, mean " +
                  std::to_string(mean_db) + " dBFS, peak " + std::to_string(peak_db) + " dBFS");
 
-    const auto album_folder = recording_album_folder(config_, job.metadata);
-    const std::string requested_name = sanitize_component(job.metadata.title);
-    const auto midi_folder = album_folder / "midi";
-    if (midi_only) {
-        if (auto midi = transcribe_midi(job, job.raw_flac, midi_folder, requested_name, logger_, leading_trim, target_duration)) {
-            keep_midi_cover(job, midi_folder, logger_);
-            Artifacts artifacts{{"midi", midi->path}};
-            const auto cover = midi_folder / "Cover.jpg";
-            if (std::filesystem::is_regular_file(cover)) artifacts["cover"] = cover;
-            save_album(config_, album_folder, job.metadata, artifacts, job.artwork.has_value() || artifacts.contains("cover"), midi->input);
-        }
+    if (!job.checkpoint.empty()) {
+        save_checked_capture(config_, job, leading_trim, target_duration);
+        logger_.info("Queued verified audio: " + job.metadata.id + " " + job.metadata.title);
         return;
     }
-
-    const auto flac_folder = album_folder / "flac";
-    std::filesystem::create_directories(flac_folder);
-
-    std::string final_name = requested_name;
-    for (int suffix = 0; ; ++suffix) {
-        if (suffix > 0) final_name = requested_name + " (" + std::to_string(suffix) + ")";
-        if (!std::filesystem::exists(album_folder / (final_name + ".m4a")) &&
-            !std::filesystem::exists(flac_folder / (final_name + ".flac"))) break;
+    publish_capture(config_, job, logger_, leading_trim, target_duration);
+    if (!midi_only) {
+        std::error_code error;
+        std::filesystem::remove(job.raw_flac, error);
+        std::filesystem::remove(job.raw_flac.string() + ".sox.log", error);
+        if (job.artwork) std::filesystem::remove(*job.artwork, error);
     }
-
-    const auto processed_flac = job.raw_flac.parent_path() / (job.raw_flac.stem().string() + ".metadata.flac");
-    const auto processed_m4a = job.raw_flac.parent_path() / (job.raw_flac.stem().string() + ".metadata.m4a");
-    const bool has_artwork = job.artwork && std::filesystem::is_regular_file(*job.artwork);
-
-    std::vector<std::string> flac_args = {"ffmpeg", "-v", "error", "-y"};
-    if (leading_trim > 0.0) flac_args.insert(flac_args.end(), {"-ss", std::to_string(leading_trim)});
-    flac_args.insert(flac_args.end(), {"-i", job.raw_flac.string()});
-    if (has_artwork) {
-        flac_args.insert(flac_args.end(), {"-i", job.artwork->string(), "-map", "0:a:0", "-map", "1:v:0"});
-    } else {
-        flac_args.insert(flac_args.end(), {"-map", "0:a:0"});
-    }
-    flac_args.insert(flac_args.end(), {"-t", std::to_string(target_duration)});
-    flac_args.insert(flac_args.end(), {"-c:a", "flac"});
-    if (has_artwork) flac_args.insert(flac_args.end(), {"-c:v", "mjpeg", "-disposition:v:0", "attached_pic"});
-    append_metadata(flac_args, job.metadata);
-    flac_args.push_back(processed_flac.string());
-    run_process(flac_args);
-
-    std::vector<std::string> m4a_args = {"ffmpeg", "-v", "error", "-y"};
-    if (leading_trim > 0.0) m4a_args.insert(m4a_args.end(), {"-ss", std::to_string(leading_trim)});
-    m4a_args.insert(m4a_args.end(), {"-i", job.raw_flac.string()});
-    if (has_artwork) {
-        m4a_args.insert(m4a_args.end(), {"-i", job.artwork->string(), "-map", "0:a:0", "-map", "1:v:0"});
-    } else {
-        m4a_args.insert(m4a_args.end(), {"-map", "0:a:0"});
-    }
-    m4a_args.insert(m4a_args.end(), {"-t", std::to_string(target_duration)});
-    m4a_args.insert(m4a_args.end(), {"-c:a", "aac", "-b:a", "256k"});
-    if (has_artwork) m4a_args.insert(m4a_args.end(), {"-c:v", "mjpeg", "-disposition:v:0", "attached_pic"});
-    append_metadata(m4a_args, job.metadata);
-    m4a_args.push_back(processed_m4a.string());
-    run_process(m4a_args);
-
-    const auto final_flac = flac_folder / (final_name + ".flac");
-    const auto final_m4a = album_folder / (final_name + ".m4a");
-    move_file(processed_flac, final_flac);
-    move_file(processed_m4a, final_m4a);
-
-    const auto cover = album_folder / "Cover.jpg";
-    if (has_artwork && !std::filesystem::exists(cover)) write_cover(job, cover, logger_);
-    apply_folder_icon(album_folder, cover, logger_);
-
-    Artifacts artifacts{{"m4a", final_m4a}, {"flac", final_flac}};
-    std::string midi_input;
-    if (std::filesystem::is_regular_file(album_folder / "Cover.jpg")) artifacts["cover"] = album_folder / "Cover.jpg";
-    if (transkun_available()) {
-        try {
-            const auto midi = transcribe_midi(job, final_flac, midi_folder, final_name, logger_);
-            if (midi) {
-                artifacts["midi"] = midi->path;
-                midi_input = midi->input;
-                apply_folder_icon(midi_folder, album_folder / "Cover.jpg", logger_);
-                if (auto score = transcribe_score(job, midi->path, album_folder, final_name, logger_)) artifacts["score"] = *score;
-            }
-        } catch (const std::exception& exception) {
-            logger_.warn("Optional Transkun transcription failed: " + std::string(exception.what()));
-        }
-    }
-
-    save_album(config_, album_folder, job.metadata, artifacts, has_artwork || artifacts.contains("cover"), midi_input);
-    std::error_code error;
-    std::filesystem::remove(job.raw_flac, error);
-    std::filesystem::remove(job.raw_flac.string() + ".sox.log", error);
-    if (job.artwork) std::filesystem::remove(*job.artwork, error);
-    logger_.info("Saved: " + final_m4a.string());
-    logger_.info("Lossless archive: " + final_flac.string());
     } catch (const std::exception& exception) {
         if (!midi_only && std::filesystem::is_regular_file(job.raw_flac)) {
             try {
@@ -1938,7 +1971,8 @@ void run_playlist(const Config& config, Logger& logger, const std::string& name,
 }
 
 bool run_service(const Config& config, Logger& logger, bool stop_after_first_attempt,
-                 const std::string& expected_id, int ready_fd, const std::string& downloaded_path) {
+                 const std::string& expected_id, int ready_fd, const std::string& downloaded_path,
+                 const std::filesystem::path& checkpoint) {
     bool input_complete = true;
     const pid_t controller_pid = expected_id.empty() ? 0 : getppid();
     if (controller_pid == 1) throw std::runtime_error("playlist controller exited");
@@ -1966,7 +2000,7 @@ bool run_service(const Config& config, Logger& logger, bool stop_after_first_att
 
     std::filesystem::path capture_workspace;
     const char* managed_work = expected_id.empty() ? nullptr : std::getenv("MCAT_PLAYLIST_WORK");
-    if (managed_work || config.mode == RecordingMode::midi_only) {
+    if (managed_work || config.mode == RecordingMode::midi_only || !checkpoint.empty()) {
         const auto parent = managed_work ? std::filesystem::path(managed_work) : config.output / ".mcat-work";
         std::filesystem::create_directories(parent);
         auto pattern = (parent / "take-XXXXXX").string();
@@ -2041,6 +2075,7 @@ bool run_service(const Config& config, Logger& logger, bool stop_after_first_att
         job.metadata = *decision.metadata;
         if (!downloaded_path.empty() && job.metadata.id == expected_id) job.metadata.source_path = downloaded_path;
         job.raw_flac = slot.path;
+        job.checkpoint = checkpoint;
         if (snapshot.state == PlayerState::playing &&
             snapshot.metadata.id == job.metadata.id && snapshot.position_seconds >= 0.0 &&
             capture_covers_track_beginning(

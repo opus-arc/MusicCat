@@ -4,6 +4,7 @@
 #import <AppKit/AppKit.h>
 #include <CommonCrypto/CommonDigest.h>
 #include <array>
+#include <cmath>
 #include <fcntl.h>
 #include <fstream>
 #include <iomanip>
@@ -184,6 +185,123 @@ std::string metadata_query(const Metadata& metadata) {
     }
 }
 
+namespace {
+constexpr std::pair<const char*, std::string Metadata::*> capture_strings[] = {
+    {"id", &Metadata::id}, {"title", &Metadata::title}, {"album", &Metadata::album},
+    {"artist", &Metadata::artist}, {"albumArtist", &Metadata::album_artist},
+    {"composer", &Metadata::composer}, {"genre", &Metadata::genre}, {"lyrics", &Metadata::lyrics},
+    {"albumDetails", &Metadata::album_details_json}, {"catalogDetails", &Metadata::catalog_details_json}
+};
+constexpr std::pair<const char*, int Metadata::*> capture_numbers[] = {
+    {"year", &Metadata::year}, {"track", &Metadata::track_number}, {"tracks", &Metadata::track_count},
+    {"disc", &Metadata::disc_number}, {"discs", &Metadata::disc_count}, {"bpm", &Metadata::bpm}
+};
+
+NSDictionary* capture_file(const fs::path& file, const fs::path& directory) {
+    if (file.parent_path() != directory || !fs::is_regular_file(fs::symlink_status(file)))
+        throw std::runtime_error("invalid checked capture file");
+    return @{@"name":ns(file.filename().string()), @"sha256":ns(digest_file(file))};
+}
+
+fs::path checked_file(const fs::path& directory, NSDictionary* entry) {
+    NSString* name = [entry isKindOfClass:NSDictionary.class] ? entry[@"name"] : nil;
+    if (![name isKindOfClass:NSString.class] || !name.length)
+        throw std::runtime_error("missing checked capture filename");
+    fs::path path = directory / name.UTF8String;
+    if (path.parent_path() != directory || !fs::is_regular_file(fs::symlink_status(path)) ||
+        ![ns(digest_file(path)) isEqual:entry[@"sha256"]])
+        throw std::runtime_error("checked capture file or checksum mismatch");
+    return path;
+}
+}
+
+void save_checked_capture(const Config& config, const ProcessingJob& job, double trim, double duration) {
+    @autoreleasepool {
+        const auto work = job.raw_flac.parent_path();
+        NSMutableDictionary* tags = [NSMutableDictionary dictionary];
+        for (const auto& [key, field] : capture_strings) tags[ns(key)] = ns(job.metadata.*field);
+        for (const auto& [key, field] : capture_numbers) tags[ns(key)] = @(job.metadata.*field);
+        NSMutableDictionary* doc = [@{@"schema":@1, @"metadata":tags, @"seconds":@(job.metadata.duration_seconds),
+            @"mode":config.mode == RecordingMode::midi_only ? @"m" : @"r",
+            @"trim":@(trim), @"duration":@(duration), @"audio":capture_file(job.raw_flac, work)} mutableCopy];
+        if (job.artwork) doc[@"artwork"] = capture_file(*job.artwork, work);
+        for (const char* key : {"MCAT_MIDI_INPUT", "MCAT_MIDI_EQ_CURVE"}) {
+            if (const char* value = getenv(key)) doc[ns(key)] = ns(value);
+        }
+        write_atomic(work / "capture.json", json_data(doc));
+        fs::create_directories(job.checkpoint.parent_path());
+        // The supervisor may reclaim its scratch tree after an exit. Move the whole verified take
+        // into the playlist's persistent queue in one operation before acknowledging the handoff.
+        fs::rename(work, job.checkpoint);
+    }
+}
+
+ProcessingJob load_checked_capture(const Config& config, const fs::path& directory,
+                                   const std::string& ident, double& trim, double& duration) {
+    @autoreleasepool {
+        const auto manifest = directory / "capture.json";
+        if (!fs::is_regular_file(fs::symlink_status(manifest))) throw std::runtime_error("missing checked capture");
+        NSDictionary* doc = parse([NSData dataWithContentsOfFile:ns(manifest.string())]);
+        NSDictionary* tags = doc[@"metadata"];
+        NSString* mode = config.mode == RecordingMode::midi_only ? @"m" : @"r";
+        if (![doc[@"schema"] isEqual:@1] || ![doc[@"mode"] isEqual:mode] ||
+            ![tags isKindOfClass:NSDictionary.class] || ![tags[@"id"] isEqual:ns(ident)])
+            throw std::runtime_error("checked capture identity mismatch");
+        ProcessingJob job;
+        for (const auto& [key, field] : capture_strings) {
+            NSString* value = tags[ns(key)];
+            if (![value isKindOfClass:NSString.class]) throw std::runtime_error("invalid capture metadata");
+            job.metadata.*field = value.UTF8String;
+        }
+        for (const auto& [key, field] : capture_numbers) {
+            NSNumber* value = tags[ns(key)];
+            if (![value isKindOfClass:NSNumber.class]) throw std::runtime_error("invalid numeric capture metadata");
+            job.metadata.*field = value.intValue;
+        }
+        for (NSString* key in @[@"seconds", @"trim", @"duration"]) {
+            if (![doc[key] isKindOfClass:NSNumber.class]) throw std::runtime_error("missing checked capture timing");
+        }
+        job.metadata.duration_seconds = [doc[@"seconds"] doubleValue];
+        trim = [doc[@"trim"] doubleValue];
+        duration = [doc[@"duration"] doubleValue];
+        if (!std::isfinite(trim) || trim < 0 || !std::isfinite(duration) || duration <= 0 ||
+            !std::isfinite(job.metadata.duration_seconds) || job.metadata.duration_seconds <= 0)
+            throw std::runtime_error("invalid checked capture timing");
+        job.checkpoint = directory;
+        job.raw_flac = checked_file(directory, doc[@"audio"]);
+        if (doc[@"artwork"]) job.artwork = checked_file(directory, doc[@"artwork"]);
+        for (const char* key : {"MCAT_MIDI_INPUT", "MCAT_MIDI_EQ_CURVE"}) {
+            NSString* value = doc[ns(key)];
+            if (value && ![value isKindOfClass:NSString.class]) throw std::runtime_error("invalid MIDI input setting");
+            if (value) setenv(key, value.UTF8String, 1); else unsetenv(key);
+        }
+        return job;
+    }
+}
+
+void remember_publication(const ProcessingJob& job, const char* role, const fs::path& staged,
+                          const fs::path& destination, const std::string& input) {
+    if (job.checkpoint.empty()) return;
+    @autoreleasepool {
+        write_atomic(job.checkpoint / (std::string(role) + ".publication.json"),
+                     json_data(@{@"path":ns(destination.string()), @"sha256":ns(digest_file(staged)), @"input":ns(input)}));
+    }
+}
+
+std::optional<PublishedFile> previous_publication(const ProcessingJob& job, const char* role, const fs::path& folder) {
+    if (job.checkpoint.empty()) return std::nullopt;
+    @autoreleasepool {
+        const auto receipt = job.checkpoint / (std::string(role) + ".publication.json");
+        NSDictionary* doc = parse([NSData dataWithContentsOfFile:ns(receipt.string())]);
+        if (![doc[@"path"] isKindOfClass:NSString.class] || ![doc[@"input"] isKindOfClass:NSString.class])
+            return std::nullopt;
+        fs::path destination([doc[@"path"] UTF8String]);
+        if (destination.parent_path() != folder || !fs::is_regular_file(fs::symlink_status(destination)) ||
+            ![ns(digest_file(destination)) isEqual:doc[@"sha256"]]) return std::nullopt;
+        return PublishedFile{destination, [doc[@"input"] UTF8String]};
+    }
+}
+
 fs::path recording_album_folder(const Config& config, const Metadata& m) {
     @autoreleasepool {
         const auto library = config.output / "Mcat Library";
@@ -270,8 +388,9 @@ void save_album(const Config& config, const fs::path& album, const Metadata& m,
         if (catalog) tracks[key][@"catalog"] = catalog;
         NSMutableArray* takes = [NSMutableArray array];
         if (tracks[key][@"takes"]) [takes addObjectsFromArray:tracks[key][@"takes"]];
-        [takes addObject:@{@"mode":config.mode == RecordingMode::midi_only ? @"m" : @"r",
-                           @"artworkExpected":@(artwork_expected || [current[@"artworkCount"] integerValue] > 0), @"files":files}];
+        NSDictionary* take = @{@"mode":config.mode == RecordingMode::midi_only ? @"m" : @"r",
+                               @"artworkExpected":@(artwork_expected || [current[@"artworkCount"] integerValue] > 0), @"files":files};
+        if (![takes containsObject:take]) [takes addObject:take];
         tracks[key][@"takes"] = takes;
         NSMutableDictionary* summary = [NSMutableDictionary dictionary];
         for (NSString* field in @[@"albumArtist",@"artist",@"composer",@"genre",@"year",@"releaseDate",@"discCount",

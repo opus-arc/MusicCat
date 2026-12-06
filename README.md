@@ -43,9 +43,21 @@ tracks in order, one transfer at a time. A size of 1 disables lookahead.
 A size of 2 allows the next track to download during the current recording.
 
 MusicCat takes the source order from Music and creates temporary playback
-playlists. Each verified recording frees its download before the next recording
-starts. Prefetch can span two temporary playlists. MusicCat stops AutoPlay at
-track boundaries and audits all the files again at the end of each group.
+playlists. With a buffer of at least two tracks, `-p`, `-m -p` and `-r -p`
+can record the next track while one offline worker finishes the previous take.
+The recorder checks the audio and saves it with its metadata, artwork and
+SHA-256 before handing it off. Each Music download stays on disk until the
+required outputs verify. MusicCat removes verified downloads between tracks
+and audits each buffer before deleting its temporary playlist.
+
+Checked audio is temporary and lives under
+`<output>/.mcat-queues/<playlist ID>-<mode>.captures/`. Rerunning the same
+command processes these takes before resuming playback. If conversion falls
+behind, one newly completed take can wait for the worker. A one-track buffer
+processes each take before starting the next recording. MIDI-only mode keeps
+the MIDI, available cover and album metadata in the library.
+
+Prefetch can span two temporary playlists. MusicCat stops AutoPlay at track boundaries.
 When Music exposes its AutoPlay switch, mcat turns it off for the run and
 restores the previous setting on exit or recovery.
 Use distinct names for playlists you want to select.
