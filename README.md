@@ -61,7 +61,10 @@ Each album has an `album.json` in both recording modes, including ordinary
 listening sessions. It contains the available album and track tags, per-disc
 and track numbers, classical work and movement information, the matching
 tracks visible in the Music library and the files published for each take.
-Entries use the Music persistent ID. Each published file has a relative path,
+Releases with the same album title get separate folders and covers when Music
+provides distinct catalog album IDs or album artists. The first release keeps
+the plain album folder name. Later releases use the catalog album ID as a suffix
+when available. Entries use the Music persistent ID. Each published file has a relative path,
 size and SHA-256. A second copy under `<output>/.mcat-index/` allows a missing
 or damaged album sidecar to be rebuilt. For an offline subscription with an
 unreadable Music cover, mcat can recover the artwork from Apple's public catalog

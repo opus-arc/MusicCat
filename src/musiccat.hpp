@@ -15,7 +15,7 @@
 
 namespace musiccat {
 
-inline constexpr const char* kVersion = "0.5.4";
+inline constexpr const char* kVersion = "0.5.5";
 
 struct Metadata {
     std::string id;

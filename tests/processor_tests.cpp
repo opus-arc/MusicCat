@@ -1,4 +1,5 @@
 #include "musiccat.hpp"
+#include "album.hpp"
 
 #include <array>
 #include <cstdio>
@@ -135,6 +136,46 @@ void test_midi_only(const std::filesystem::path& root, const std::filesystem::pa
             "keep a pre-existing MIDI when a later recording has the same title");
     require(!std::filesystem::exists(score_calls), "skip both midiscribe status and score conversion");
     require(std::filesystem::is_empty(work), "clean work files after a capture without artwork");
+
+    auto first_release = make_job("first-release", "Schubert - Piano Works");
+    first_release.metadata.id = "first-release";
+    first_release.metadata.album_artist = "Gerhard Oppitz";
+    first_release.metadata.catalog_details_json = R"({"collectionId":"1355103175"})";
+    auto second_release = make_job("second-release", "Schubert - Piano Works");
+    second_release.metadata.id = "second-release";
+    second_release.metadata.album_artist = "Daniel Lebhardt";
+    second_release.metadata.catalog_details_json = R"({"collectionId":"1539239976"})";
+    require(std::system(("ffmpeg -v error -y -f lavfi -i color=red:s=32x32 -frames:v 1 " +
+                         quote(*second_release.artwork)).c_str()) == 0, "generate the other release's artwork");
+    musiccat::Processor releases(config, logger);
+    releases.enqueue(std::move(first_release));
+    releases.enqueue(std::move(second_release));
+    releases.finish();
+    const auto first_album = library / "Schubert - Piano Works";
+    const auto second_album = library / "Schubert - Piano Works [1539239976]";
+    for (const auto& folder : {first_album, second_album})
+        require(std::filesystem::is_regular_file(folder / "midi" / "Piano.mid") &&
+                std::filesystem::is_regular_file(folder / "midi" / "Cover.jpg"),
+                "each same-title release keeps its own MIDI and cover");
+    require(read_file(first_album / "midi" / "Cover.jpg") != read_file(second_album / "midi" / "Cover.jpg"),
+            "each release retains the corresponding artwork");
+    require(read_file(first_album / "album.json").find("second-release") == std::string::npos &&
+            read_file(second_album / "album.json").find("first-release") == std::string::npos,
+            "distinct releases keep separate take metadata");
+    musiccat::Metadata reissue;
+    reissue.album = "Schubert - Piano Works";
+    reissue.album_artist = "Daniel Lebhardt";
+    reissue.catalog_details_json = R"({"collectionId":1539239976})";
+    require(musiccat::recording_album_folder(config, reissue) == second_album,
+            "later tracks with the same release ID reuse the disambiguated folder");
+    reissue.album_artist = "Gerhard Oppitz";
+    reissue.catalog_details_json = R"({"collectionId":999})";
+    require(musiccat::recording_album_folder(config, reissue) == library / "Schubert - Piano Works [999]",
+            "an otherwise identical reissue has its own folder when catalog IDs differ");
+    reissue.album_artist = "Another Pianist";
+    reissue.catalog_details_json.clear();
+    require(musiccat::recording_album_folder(config, reissue) == library / "Schubert - Piano Works [Another Pianist]",
+            "the credited album artist distinguishes releases when Music has no store ID");
 }
 
 } // namespace

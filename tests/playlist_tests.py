@@ -459,6 +459,29 @@ class PlaylistTests(unittest.TestCase):
         self.assertEqual(state["tier"], "lossless")
         self.assertFalse(path.exists())
 
+    def test_download_catalog_reads_only_unambiguous_numeric_store_tags(self):
+        def box(tag, data):
+            return struct.pack(">I4s", len(data) + 8, tag) + data
+
+        def item(tag, value, width, kind):
+            return box(tag, box(b"data", struct.pack(">II", kind, 0) + value.to_bytes(width, "big")))
+
+        asset = self.root / "download.m4p"
+        def write_catalog(contents):
+            payload = box(b"meta", bytes(4) + box(b"ilst", contents))
+            asset.write_bytes(box(b"moov", box(b"udta", payload)))
+
+        song = item(b"cnID", 1234, 4, 21)
+        release = item(b"plID", 5678901234, 8, 0)
+        write_catalog(song + release + item(b"atID", 42, 4, 21))
+        self.assertEqual(p.mp4_catalog(asset), {"trackId": "1234", "collectionId": "5678901234"})
+        write_catalog(song + release + item(b"plID", 123, 8, 22))
+        self.assertEqual(p.mp4_catalog(asset), {"trackId": "1234"})
+        write_catalog(song + item(b"plID", 1234, 4, 1))
+        self.assertEqual(p.mp4_catalog(asset), {"trackId": "1234"})
+        asset.write_bytes(asset.read_bytes()[:-1])
+        self.assertEqual(p.mp4_catalog(asset), {})
+
     def test_catalog_metadata_and_cross_mode_reuse_with_midi_folder_cover(self):
         def box(tag, data):
             return struct.pack(">I4s", len(data)+8, tag) + data
@@ -532,11 +555,22 @@ class PlaylistTests(unittest.TestCase):
         visible, mirror = folder / "album.json", self.root / ".mcat-index" / "Album.json"
         old = {"metadata": {"name": "old"}, "takes": []}
         updated = {"metadata": {"name": "current"}, "takes": []}
-        p.atomic_json(mirror, {"schema": 1, "album": "Album", "tracks": {"shared": old, "onlyBackup": old}})
-        p.atomic_json(visible, {"schema": 1, "album": "Album", "tracks": {"shared": updated, "onlyAlbum": updated}})
-        tracks = p.album_index(mirror, visible)["tracks"]
+        p.atomic_json(mirror, {"schema": 1, "album": "Album", "catalogAlbumID": "123", "folderAlbumArtist": "Artist",
+                               "tracks": {"shared": old, "onlyBackup": old}})
+        current = {"schema": 1, "album": "Album", "tracks": {"shared": updated, "onlyAlbum": updated}}
+        p.atomic_json(visible, current)
+        merged = p.album_index(mirror, visible)
+        self.assertEqual((merged["catalogAlbumID"], merged["folderAlbumArtist"]), ("123", "Artist"))
+        tracks = merged["tracks"]
         self.assertEqual(set(tracks), {"shared", "onlyBackup", "onlyAlbum"})
         self.assertEqual(tracks["shared"]["metadata"]["name"], "current")
+        current["catalogAlbumID"] = "456"
+        p.atomic_json(visible, current)
+        self.assertEqual(p.album_index(mirror, visible), current)
+        self.assertFalse(list(mirror.parent.glob("*.damaged.json")))
+        self.assertEqual(p.album_index(mirror, visible, preserve_conflict=True), current)
+        displaced, = mirror.parent.glob("*.damaged.json")
+        self.assertEqual(p.read_index(displaced), p.read_index(mirror))
 
     def test_midi_events_and_running_status(self):
         valid = bytes.fromhex("00 90 3c 40 81 00 3c 00 00 ff 2f 00")

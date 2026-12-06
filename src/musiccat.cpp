@@ -1365,7 +1365,7 @@ void Processor::process(ProcessingJob job) {
     logger_.info("Audio QC: " + std::to_string(effective_duration) + " s, mean " +
                  std::to_string(mean_db) + " dBFS, peak " + std::to_string(peak_db) + " dBFS");
 
-    const auto album_folder = config_.output / "Mcat Library" / sanitize_component(job.metadata.album);
+    const auto album_folder = recording_album_folder(config_, job.metadata);
     const std::string requested_name = sanitize_component(job.metadata.title);
     const auto midi_folder = album_folder / "midi";
     if (midi_only) {
@@ -1949,12 +1949,23 @@ bool run_service(const Config& config, Logger& logger, bool stop_after_first_att
         const Metadata base_metadata = job.metadata;
         const auto artwork_path = std::filesystem::path(job.raw_flac.string() + ".artwork");
         job.enrichment = std::async(std::launch::async,
-            [base_metadata, artwork_path] {
+            [base_metadata, artwork_path, downloaded_path] {
                 AppleMusicClient background_music;
                 ProcessingJob::Enrichment result;
                 result.metadata = background_music.enrich_metadata(base_metadata);
                 result.artwork = background_music.export_artwork(
                     result.metadata, artwork_path, &result.artwork_error);
+                if (result.metadata.catalog_details_json.empty() &&
+                    std::filesystem::path(downloaded_path).extension() == ".m4p") {
+                    try {
+                        auto tags = run_process({"python3", "-c", kPlaylistController,
+                            "--download-catalog", downloaded_path}, true, std::chrono::seconds(5));
+                        if (tags.status == 0 && trim(tags.output) != "{}")
+                            result.metadata.catalog_details_json = std::move(tags.output);
+                    } catch (const std::exception&) {
+                        // An unavailable store tag leaves native artist-based grouping available.
+                    }
+                }
                 try {
                     result.metadata.album_details_json = run_process({"/usr/bin/osascript", "-l", "JavaScript",
                         "-e", kMusicAutomation, "metadata", metadata_query(result.metadata)}, true, std::chrono::seconds(20)).output;

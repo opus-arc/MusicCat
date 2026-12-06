@@ -87,12 +87,33 @@ NSDictionary* load_index(const fs::path& path) {
     return doc;
 }
 
+NSString* collection_id(NSDictionary* catalog) {
+    if (![catalog isKindOfClass:NSDictionary.class]) return nil;
+    id value = catalog[@"collectionId"];
+    NSString* text = [value isKindOfClass:NSNumber.class] ? [value stringValue] : value;
+    if (![text isKindOfClass:NSString.class] || !text.length || text.length > 20 || [text hasPrefix:@"0"])
+        return nil;
+    NSCharacterSet* invalid = [[NSCharacterSet characterSetWithCharactersInString:@"0123456789"] invertedSet];
+    return [text rangeOfCharacterFromSet:invalid].location == NSNotFound ? text : nil;
+}
+
 NSDictionary* current_index(const fs::path& visible, const fs::path& mirror) {
     NSDictionary* current = load_index(visible);
     NSDictionary* backup = load_index(mirror);
     if (!current) return backup;
-    if (!backup || [current isEqual:backup] || ![current[@"album"] isEqual:backup[@"album"]]) return current;
+    if (!backup || [current isEqual:backup]) return current;
+    const bool different_store = current[@"catalogAlbumID"] && backup[@"catalogAlbumID"] &&
+        ![current[@"catalogAlbumID"] isEqual:backup[@"catalogAlbumID"]];
+    if (different_store || ![current[@"album"] isEqual:backup[@"album"]]) {
+        // The visible folder is authoritative. Retain the displaced index before a repair writes its mirror.
+        const auto displaced = mirror.parent_path() / (digest_file(mirror) + ".damaged.json");
+        fs::copy_file(mirror, displaced, fs::copy_options::skip_existing);
+        return current;
+    }
     NSMutableDictionary* merged = [current mutableCopy];
+    for (NSString* field in @[@"catalogAlbumID", @"folderAlbumArtist"]) {
+        if (!merged[field] && backup[field]) merged[field] = backup[field];
+    }
     NSMutableDictionary* tracks = [current[@"tracks"] mutableCopy];
     for (NSString* key in backup[@"tracks"]) {
         NSDictionary* saved = backup[@"tracks"][key];
@@ -122,6 +143,28 @@ void merge_track(NSMutableDictionary* tracks, NSString* key, NSDictionary* metad
     track[@"metadata"] = tags;
     tracks[key] = track;
 }
+
+bool shared_release(NSDictionary* doc, NSString* title, NSString* store, NSString* artist) {
+    if (!doc) return true;
+    if (store && [doc[@"catalogAlbumID"] isKindOfClass:NSString.class])
+        return [doc[@"catalogAlbumID"] isEqual:store];
+    if (doc[@"album"] && ![title isEqual:doc[@"album"]]) return false;
+    NSMutableSet* known_ids = [NSMutableSet set];
+    NSMutableSet* known_artists = [NSMutableSet set];
+    if ([doc[@"folderAlbumArtist"] isKindOfClass:NSString.class]) [known_artists addObject:doc[@"folderAlbumArtist"]];
+    // Metadata-only peer rows can include another edition with the same title.
+    for (NSDictionary* track in [doc[@"tracks"] allValues]) {
+        if (![track[@"takes"] count]) continue;
+        NSString* ident = collection_id(track[@"catalog"]);
+        if (ident) [known_ids addObject:ident];
+        NSString* credited = track[@"metadata"][@"albumArtist"];
+        if ([credited isKindOfClass:NSString.class] && credited.length) [known_artists addObject:credited];
+    }
+    if (store && known_ids.count) return known_ids.count == 1 && [known_ids containsObject:store];
+    if (artist.length) for (NSString* credited in known_artists)
+        if ([credited caseInsensitiveCompare:artist] != NSOrderedSame) return false;
+    return true;
+}
 }
 
 std::string metadata_query(const Metadata& metadata) {
@@ -130,6 +173,44 @@ std::string metadata_query(const Metadata& metadata) {
                                      @"path": ns(metadata.source_path), @"seconds": @(metadata.duration_seconds),
                                      @"disc": @(metadata.disc_number), @"track": @(metadata.track_number)});
         return std::string(static_cast<const char*>(data.bytes), data.length);
+    }
+}
+
+fs::path recording_album_folder(const Config& config, const Metadata& m) {
+    @autoreleasepool {
+        const auto library = config.output / "Mcat Library";
+        const auto base = sanitize_component(m.album);
+        NSString* title = ns(m.album);
+        NSString* artist = ns(m.album_artist);
+        NSString* store = collection_id(parse([ns(m.catalog_details_json) dataUsingEncoding:NSUTF8StringEncoding]));
+        if (!store && !artist.length) return library / base;
+
+        const auto index = config.output / ".mcat-index";
+        fs::create_directories(index);
+        const std::string label = store ? std::string(store.UTF8String) : sanitize_component(m.album_artist, 96);
+        for (int number = 0; number < 10000; ++number) {
+            const auto suffix = " [" + label + (number > 1 ? "-" + std::to_string(number) : "") + "]";
+            const auto name = number ? sanitize_component(m.album, 180 - suffix.size()) + suffix : base;
+            const auto folder = library / name;
+            if (fs::is_symlink(folder) || (fs::exists(folder) && !fs::is_directory(folder))) continue;
+            AlbumLock lock(index / (name + ".lock"));
+            const auto visible = folder / "album.json";
+            const auto mirror = index / (name + ".json");
+            NSDictionary* doc = current_index(visible, mirror);
+            if (!shared_release(doc, title, store, artist)) continue;
+            // Let save_album retain damaged sidecars before rebuilding them.
+            if (!doc && (fs::exists(visible) || fs::exists(mirror))) return folder;
+            if ((store && !doc[@"catalogAlbumID"]) || (artist.length && !doc[@"folderAlbumArtist"])) {
+                NSMutableDictionary* reserved = doc ? [doc mutableCopy] :
+                    [@{@"schema":@1, @"album":title, @"folder":ns(name), @"tracks":@{}} mutableCopy];
+                if (store) reserved[@"catalogAlbumID"] = store;
+                if (artist.length && !reserved[@"folderAlbumArtist"]) reserved[@"folderAlbumArtist"] = artist;
+                // Reserve the name before two concurrent conversions can publish different covers.
+                write_atomic(mirror, json_data(reserved));
+            }
+            return folder;
+        }
+        throw std::runtime_error("cannot allocate an album folder for " + m.album);
     }
 }
 
@@ -190,7 +271,15 @@ void save_album(const Config& config, const fs::path& album, const Metadata& m,
             }
             if (values.count) summary[field] = values.array;
         }
-        NSData* doc = json_data(@{@"schema":@1, @"album":ns(m.album), @"folder":ns(album.filename().string()), @"metadata":summary, @"tracks":tracks});
+        NSMutableDictionary* record = [@{@"schema":@1, @"album":ns(m.album), @"folder":ns(album.filename().string()),
+                                          @"metadata":summary, @"tracks":tracks} mutableCopy];
+        NSString* store = [previous[@"catalogAlbumID"] isKindOfClass:NSString.class]
+            ? previous[@"catalogAlbumID"] : collection_id(catalog);
+        NSString* artist = [previous[@"folderAlbumArtist"] isKindOfClass:NSString.class]
+            ? previous[@"folderAlbumArtist"] : ns(m.album_artist);
+        if (store.length) record[@"catalogAlbumID"] = store;
+        if (artist.length) record[@"folderAlbumArtist"] = artist;
+        NSData* doc = json_data(record);
         write_atomic(mirror, doc);
         write_atomic(visible, doc);
     }

@@ -120,12 +120,23 @@ def read_index(path):
     return None
 
 
-def album_index(mirror, visible):
+def album_index(mirror, visible, *, preserve_conflict=False):
     current, backup = read_index(visible), read_index(mirror)
     if not current:
         return backup
-    if not backup or current == backup or current.get("album") != backup.get("album"):
+    if not backup or current == backup:
         return current
+    different_store = (current.get("catalogAlbumID") and backup.get("catalogAlbumID") and
+                       current["catalogAlbumID"] != backup["catalogAlbumID"])
+    if different_store or current.get("album") != backup.get("album"):
+        if preserve_conflict:
+            displaced = mirror.with_name(sha256(mirror) + ".damaged.json")
+            if not displaced.exists():
+                atomic_json(displaced, backup)
+        return current
+    for field in ("catalogAlbumID", "folderAlbumArtist"):
+        if backup.get(field) and not current.get(field):
+            current[field] = backup[field]
     # A copied library and a surviving mirror can each contain a valid, unique take.
     for ident, saved in backup["tracks"].items():
         if ident not in current["tracks"]:
@@ -336,7 +347,7 @@ class Library:
             visible = self.library / name / "album.json"
             with mirror.with_suffix(".lock").open("a") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX)
-                doc = album_index(mirror, visible)
+                doc = album_index(mirror, visible, preserve_conflict=True)
                 if not doc or key not in doc["tracks"]:
                     continue
                 t = doc["tracks"][key]
@@ -461,7 +472,7 @@ class Library:
             self.index.mkdir(parents=True, exist_ok=True)
             with mirror.with_suffix(".lock").open("a") as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX)
-                doc = album_index(mirror, visible)
+                doc = album_index(mirror, visible, preserve_conflict=True)
                 if not doc or doc.get("folder", name) != name:
                     continue
                 track = doc["tracks"].get(track_id)
@@ -530,11 +541,47 @@ def mp4_boxes(file, end):
         file.seek(start + size)
 
 
+def mp4_catalog(path):
+    """Read only the store's numeric song and album tags from the metadata atom."""
+    fields = {b"cnID": "trackId", b"plID": "collectionId"}
+    found = {}
+    try:
+        with path.open("rb") as f:
+            end = os.fstat(f.fileno()).st_size
+            for wanted in (b"moov", b"udta", b"meta", b"ilst"):
+                for tag, child_end in mp4_boxes(f, end):
+                    if tag == wanted:
+                        end = child_end
+                        if tag == b"meta":
+                            f.seek(4, 1)
+                        break
+                else:
+                    return {}
+            for tag, field_end in mp4_boxes(f, end):
+                if tag not in fields:
+                    continue
+                for kind, value_end in mp4_boxes(f, field_end):
+                    length = value_end - f.tell()
+                    if kind == b"data" and length in (12, 16):
+                        data_type, _ = struct.unpack(">II", f.read(8))
+                        payload = f.read(length - 8)
+                        if len(payload) != length - 8:
+                            return {}
+                        value = int.from_bytes(payload, "big")
+                        if data_type in (0, 21, 22) and value:
+                            found.setdefault(fields[tag], set()).add(str(value))
+        return {key: values.pop() for key, values in found.items() if len(values) == 1}
+    except (OSError, ValueError, struct.error):
+        return {}
+
+
 def catalog_song_id(track):
     """Read the native download's catalog identifier without opening any audio samples."""
     if not track.get("path") or track.get("cloud") not in ("subscription", "purchased", "matched"):
         return None
     path = Path(track["path"])
+    if path.suffix.lower() == ".m4p":
+        return mp4_catalog(path).get("trackId")
     try:
         if path.suffix.lower() == ".movpkg":
             boot = path / "boot.xml"
@@ -542,25 +589,6 @@ def catalog_song_id(track):
                 ids = set(re.findall(rb"P[0-9]+_A([1-9][0-9]*)_", boot.read_bytes()))
                 if len(ids) == 1:
                     return ids.pop().decode("ascii")
-        elif path.suffix.lower() == ".m4p":
-            # Walk the MP4 metadata hierarchy; cnID is the iTunes catalog song ID.
-            with path.open("rb") as f:
-                end = path.stat().st_size
-                for wanted in (b"moov", b"udta", b"meta", b"ilst", b"cnID", b"data"):
-                    for tag, child_end in mp4_boxes(f, end):
-                        if tag == wanted:
-                            end = child_end
-                            if tag == b"meta":
-                                f.seek(4, 1)
-                            break
-                    else:
-                        return None
-                length = end - f.tell()
-                if length in (12, 16):
-                    data_type, _ = struct.unpack(">II", f.read(8))
-                    value = int.from_bytes(f.read(length - 8), "big")
-                    if data_type in (0, 21, 22) and value:
-                        return str(value)
     except (OSError, ValueError, struct.error):
         pass
     return None
@@ -1441,6 +1469,9 @@ def main(argv):
 
 
 if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "--download-catalog":
+        print(json.dumps(mp4_catalog(Path(sys.argv[2]))))
+        sys.exit(0)
 
     def interrupted(*_):
         raise KeyboardInterrupt()
