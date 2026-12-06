@@ -100,13 +100,19 @@ void test_midi_only(const std::filesystem::path& root, const std::filesystem::pa
         outputs.insert(entry.path().lexically_relative(album));
     }
     require(outputs == std::set<std::filesystem::path>{
-                "album.json", "midi", "midi/Piano.mid", "midi/Piano (1).mid", "midi/Cover.jpg"},
+                "album.json", "midi", "midi/Piano.mid", "midi/Piano (1).mid", "midi/Cover.jpg", "midi/Icon\r"},
             "keep both MIDI takes, the cover and the album metadata");
     const auto cover = album / "midi" / "Cover.jpg";
     require(command_output("ffprobe -v error -show_entries stream=codec_name -of csv=p=0 " +
                            quote(cover)) == "mjpeg\n", "save actual JPEG artwork in the MIDI folder");
-    require(read_file(fake_bin / "fileicon.calls").find(cover.string()) != std::string::npos,
-            "use the retained JPEG for the MIDI folder icon");
+    const auto icon_calls = [&] {
+        std::ifstream calls(fake_bin / "fileicon.calls");
+        size_t count = 0;
+        for (std::string argument; std::getline(calls, argument);)
+            if (argument == cover.string()) ++count;
+        return count;
+    };
+    require(icon_calls() == 1, "apply the same cover only once across repeated takes");
     const auto input = read_file(fake_bin / "transkun.input");
     require(input.find("codec_name=pcm_s16le") != std::string::npos &&
             input.find("sample_rate=44100") != std::string::npos &&
@@ -136,6 +142,18 @@ void test_midi_only(const std::filesystem::path& root, const std::filesystem::pa
             "keep a pre-existing MIDI when a later recording has the same title");
     require(!std::filesystem::exists(score_calls), "skip both midiscribe status and score conversion");
     require(std::filesystem::is_empty(work), "clean work files after a capture without artwork");
+
+    require(std::filesystem::remove(album / "midi" / "Icon\r"), "remove the generated test folder icon");
+    musiccat::Processor repair_icon(config, logger);
+    repair_icon.enqueue(make_job("repair-folder-icon", "New album"));
+    repair_icon.finish();
+    require(icon_calls() == 2 && std::filesystem::exists(album / "midi" / "Icon\r"),
+            "restore an icon removed between takes");
+    std::filesystem::last_write_time(cover, std::filesystem::file_time_type::clock::now());
+    musiccat::Processor refresh_icon(config, logger);
+    refresh_icon.enqueue(make_job("refresh-folder-icon", "New album"));
+    refresh_icon.finish();
+    require(icon_calls() == 3, "refresh the folder icon when its source changes");
 
     auto first_release = make_job("first-release", "Schubert - Piano Works");
     first_release.metadata.id = "first-release";
@@ -328,7 +346,12 @@ int main() {
     }
     {
         std::ofstream script(fake_fileicon);
-        script << "#!/bin/sh\nprintf '%s\\n' \"$@\" >> \"$0.calls\"\n";
+        script << "#!/bin/sh\n"
+                  "printf '%s\\n' \"$@\" >> \"$0.calls\"\n"
+                  "icon=\"$2/Icon$(printf '\\r')\"\n"
+                  "touch \"$icon\" && printf icon > \"$icon/..namedfork/rsrc\" || exit 1\n"
+                  "/usr/bin/xattr -wx com.apple.FinderInfo "
+                  "0000000000000000040000000000000000000000000000000000000000000000 \"$2\"\n";
     }
     chmod(fake_transkun.c_str(), 0755);
     chmod(fake_midiscribe.c_str(), 0755);

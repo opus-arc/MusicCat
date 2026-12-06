@@ -30,6 +30,7 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <sys/xattr.h>
 #include <unistd.h>
 
 namespace musiccat {
@@ -1213,11 +1214,48 @@ void write_cover(const ProcessingJob& job, const std::filesystem::path& destinat
     publish_if_absent(staged, destination);
 }
 
+using FileRevision = std::array<std::uint64_t, 4>;
+
+std::optional<FileRevision> file_revision(const std::filesystem::path& path) {
+    struct stat info{};
+    if (::stat(path.c_str(), &info) != 0 || !S_ISREG(info.st_mode)) return std::nullopt;
+    return FileRevision{static_cast<std::uint64_t>(info.st_dev), static_cast<std::uint64_t>(info.st_ino),
+                        static_cast<std::uint64_t>(info.st_ctimespec.tv_sec),
+                        static_cast<std::uint64_t>(info.st_ctimespec.tv_nsec)};
+}
+
 void apply_folder_icon(const std::filesystem::path& folder, const std::filesystem::path& cover,
                        Logger& logger) {
-    if (std::filesystem::is_regular_file(cover) && executable_exists("fileicon")) {
-        const auto result = run_process({"fileicon", "set", folder.string(), cover.string()}, false);
-        if (result.status != 0) logger.warn("Could not apply the cover to " + folder.string());
+    const auto source = file_revision(cover);
+    if (!source) return;
+    const auto installed_icon = [&]() -> std::optional<FileRevision> {
+        std::array<unsigned char, 32> finder_info{};
+        if (getxattr(folder.c_str(), "com.apple.FinderInfo", finder_info.data(), finder_info.size(),
+                     0, XATTR_NOFOLLOW) != static_cast<ssize_t>(finder_info.size()) ||
+            !(finder_info[8] & 0x04)) return std::nullopt; // Finder's kHasCustomIcon flag.
+        const auto icon = folder / "Icon\r";
+        if (getxattr(icon.c_str(), "com.apple.ResourceFork", nullptr, 0, 0, XATTR_NOFOLLOW) <= 0)
+            return std::nullopt;
+        return file_revision(icon);
+    };
+    constexpr char stamp[] = "org.musiccat.cover-icon-v1";
+    std::array<FileRevision, 2> saved{};
+    const auto before = installed_icon();
+    if (before) {
+        const auto bytes = getxattr(folder.c_str(), stamp, saved.data(), sizeof(saved), 0, XATTR_NOFOLLOW);
+        if (bytes == static_cast<ssize_t>(sizeof(saved)) && saved[0] == *source && saved[1] == *before)
+            return;
+    }
+    if (!executable_exists("fileicon")) return;
+    if (run_process({"fileicon", "set", folder.string(), cover.string()}, false).status != 0) {
+        logger.warn("Could not apply the cover to " + folder.string());
+        return;
+    }
+    // The cache is optional on volumes that cannot store extended attributes.
+    const auto after = installed_icon();
+    if (after && file_revision(cover) == source) {
+        saved = {*source, *after};
+        setxattr(folder.c_str(), stamp, saved.data(), sizeof(saved), 0, XATTR_NOFOLLOW);
     }
 }
 
