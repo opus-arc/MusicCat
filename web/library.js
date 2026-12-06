@@ -18,6 +18,9 @@ let playState = "idle",
 let wantsPlay = false,
   recoverWhenReady = false,
   recovered = false;
+let readySince = 0;
+let resumeAt = 0;
+let waitingForFile = false;
 
 function node(tag, css, value) {
   const el = document.createElement(tag);
@@ -309,13 +312,13 @@ function playerUI() {
   $("prev").disabled = sequence.indexOf(selected.id) <= 0;
   $("next").disabled =
     sequence.indexOf(selected.id) < 0 || sequence.indexOf(selected.id) >= sequence.length - 1;
-  $("seek").disabled = !Number.isFinite(audio.duration);
   updateTime();
 }
 
 function updateTime() {
   if (!selected) return;
-  const total = Number.isFinite(audio.duration) ? audio.duration : selected.seconds;
+  const total = Math.max(selected.seconds, Number.isFinite(audio.duration) ? audio.duration : 0);
+  $("seek").disabled = !audio.seekable.length;
   $("length").textContent = duration(total);
   $("elapsed").textContent = duration(audio.currentTime);
   $("seek").max = String(total || 1);
@@ -329,6 +332,10 @@ function beginPlayback() {
   playState = "loading";
   errorText = "";
   playerUI();
+  if (waitingForFile) {
+    readRenderState();
+    return;
+  }
   audio.play().catch((e) => {
     if (gen !== generation || e.name === "AbortError") return;
     if (e.name === "NotAllowedError") {
@@ -344,13 +351,45 @@ function beginPlayback() {
   });
 }
 
+function playPreparedFile() {
+  waitingForFile = false;
+  audio.src = "/listen/" + selected.id + "/" + selected.version;
+  beginPlayback();
+}
+
+async function prepareFile(t, gen) {
+  try {
+    const response = await fetch("/prepare/" + t.id + "/" + t.version, { method: "POST" });
+    const state = await response.json();
+    if (gen !== generation || !waitingForFile) return;
+    if (!response.ok || state.state === "error") throw Error(state.message || state.error);
+    if (state.state === "ready" && wantsPlay) playPreparedFile();
+  } catch (error) {
+    if (gen === generation && waitingForFile) {
+      waitingForFile = false;
+      playState = "error";
+      errorText = error.message || "无法准备试听，点播放重试";
+      playerUI();
+    }
+  }
+}
+
 function play(t, ids) {
   if (!t) return;
+  if (!tracks.has(t.id) || !albums.has(t.album)) {
+    playState = "error";
+    errorText = "这份转录已移出馆藏";
+    wantsPlay = false;
+    playerUI();
+    return;
+  }
   generation++;
   selected = t;
   sequence = ids;
   recovered = false;
   recoverWhenReady = false;
+  readySince = 0;
+  resumeAt = 0;
   $("player").hidden = false;
   document.body.classList.add("with-player");
   $("p-title").textContent = t.title;
@@ -365,9 +404,21 @@ function play(t, ids) {
       artwork: a.cover ? [{ src: "/cover/" + a.id + "/" + a.cover }] : [],
     });
   }
-  audio.src = "/listen/" + t.id + "/" + t.version;
-  // Keep the play call inside the tap for mobile Safari, including the first render.
-  beginPlayback();
+  waitingForFile = !audio.canPlayType("application/vnd.apple.mpegurl");
+  if (waitingForFile) {
+    // Keep phone connections short while a long piece is being prepared.
+    audio.pause();
+    audio.removeAttribute("src");
+    audio.load();
+    wantsPlay = true;
+    playState = "loading";
+    playerUI();
+    prepareFile(t, generation);
+  } else {
+    audio.src = "/start/" + t.id + "/" + t.version;
+    // Keep the play call inside the tap for mobile Safari.
+    beginPlayback();
+  }
   markPlaying();
 }
 
@@ -400,14 +451,26 @@ async function readRenderState() {
     if (!res.ok) return;
     const state = await res.json();
     if (gen !== generation || !["loading", "queued", "error"].includes(playState)) return;
-    if (state.state === "error") {
+    if (state.state === "ready" && !readySince) readySince = Date.now();
+    const staleRequest = readySince && Date.now() - readySince > 3000 && audio.readyState < 2;
+    if (state.state === "ready" && waitingForFile && wantsPlay) {
+      playPreparedFile();
+    } else if (state.state === "error") {
       playState = "error";
+      waitingForFile = false;
       errorText = state.message;
       recoverWhenReady = false;
-    } else if (state.state === "ready" && recoverWhenReady && wantsPlay && !recovered) {
+    } else if (
+      state.state === "ready" &&
+      (recoverWhenReady || staleRequest) &&
+      wantsPlay &&
+      !recovered
+    ) {
       // A mobile media request can time out during a long first render.
       recovered = true;
       recoverWhenReady = false;
+      resumeAt = audio.currentTime || 0;
+      audio.src = "/listen/" + selected.id + "/" + selected.version;
       audio.load();
       beginPlayback();
     } else if (playState !== "error" || (recoverWhenReady && state.state !== "cold")) {
@@ -443,11 +506,15 @@ $("toggle").onclick = toggle;
 $("next").onclick = () => step(1);
 $("prev").onclick = () => step(-1);
 $("seek").oninput = () => {
-  if (Number.isFinite(audio.duration)) audio.currentTime = Number($("seek").value);
+  if (audio.seekable.length) {
+    const last = audio.seekable.end(audio.seekable.length - 1);
+    audio.currentTime = Math.min(Number($("seek").value), last);
+  }
 };
 $("dismiss").onclick = () => {
   generation++;
   selected = null;
+  waitingForFile = false;
   sequence = [];
   wantsPlay = false;
   recoverWhenReady = false;
@@ -472,6 +539,14 @@ audio.onpause = () => {
   }
 };
 audio.onended = () => {
+  if (selected && wantsPlay && !recovered && audio.currentTime + 5 < selected.seconds) {
+    playState = "error";
+    errorText = "正在恢复试听…";
+    recoverWhenReady = true;
+    playerUI();
+    readRenderState();
+    return;
+  }
   playState = "ended";
   playerUI();
   step(1);
@@ -485,7 +560,13 @@ audio.onerror = () => {
     readRenderState();
   }
 };
-audio.onloadedmetadata = playerUI;
+audio.onloadedmetadata = () => {
+  if (resumeAt > 0 && Number.isFinite(audio.duration)) {
+    audio.currentTime = Math.min(resumeAt, audio.duration);
+    resumeAt = 0;
+  }
+  playerUI();
+};
 audio.ontimeupdate = updateTime;
 if ("mediaSession" in navigator) {
   for (const [action, fn] of Object.entries({

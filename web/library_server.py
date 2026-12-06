@@ -24,6 +24,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import quote, urlsplit
 
 import mido
+from live_preview import LivePreview, playlist
 
 
 STATIC = Path(__file__).resolve().parent
@@ -271,12 +272,15 @@ class Renders:
         for stale in cache.glob("work-*"):
             if stale.is_dir() and not stale.is_symlink():
                 shutil.rmtree(stale)
+        for directory in cache.glob("*.hls"):
+            if b"#EXT-X-ENDLIST" not in (playlist(directory) or b""):
+                shutil.rmtree(directory)
         threading.Thread(target=self.run, daemon=True, name="bBpl").start()
 
     def path(self, track):
         return self.cache / (digest((self.engine + track.sha).encode()) + ".m4a")
 
-    def get(self, track, start=False):
+    def get(self, track, start=False, live=False):
         path = self.path(track)
         with self.lock:
             if path.is_file():
@@ -288,18 +292,34 @@ class Renders:
                 del self.jobs[path]
                 job = None
             if not job and start:
-                job = dict(state="queued", message="", event=threading.Event())
+                directory = path.with_suffix(".hls")
+                if directory.exists() and b"#EXT-X-ENDLIST" not in (playlist(directory) or b""):
+                    shutil.rmtree(directory)
+                job = dict(state="queued", message="", event=threading.Event(), want_live=live)
                 try:
                     self.pending.put_nowait((track, path, job))
                 except queue.Full:
                     raise PlaybackError("试听队列已满，请稍后再试。")
                 self.jobs[path] = job
+            elif job and live:
+                job["want_live"] = True
             return (job["state"], job["message"], job["event"]) if job else ("cold", "", None)
 
     def prune(self, keep):
         entries = sorted((p for p in self.cache.glob("*.m4a") if p != keep),
                          key=lambda p: p.stat().st_mtime)
         size = keep.stat().st_size + sum(p.stat().st_size for p in entries)
+        dirs = sorted(self.cache.glob("*.hls"), key=lambda p: p.stat().st_mtime)
+        sizes = {d: sum(p.stat().st_size for p in d.iterdir() if p.is_file()) for d in dirs}
+        size += sum(sizes.values())
+        for directory in dirs:
+            if size <= self.limit:
+                break
+            # A phone may still be listening to the early segments after the
+            # full M4A became available. Active readers refresh the directory.
+            if directory != keep.with_suffix(".hls") and time.time() - directory.stat().st_mtime > 120:
+                shutil.rmtree(directory)
+                size -= sizes[directory]
         for p in entries:
             if size <= self.limit:
                 break
@@ -317,9 +337,22 @@ class Renders:
             if digest(data) != track.sha:
                 raise PlaybackError("馆藏文件刚刚更新，请重新选择曲目。")
             midi.write_bytes(data)
-            subprocess.run(["/usr/bin/nice", "-n", "12", self.bbpl, "-e", midi, "-o", folder],
-                           check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
-                           stdin=subprocess.DEVNULL, cwd=folder, timeout=max(180, track.info["seconds"] * 2))
+            directory = target.with_suffix(".hls")
+            complete_stream = b"#EXT-X-ENDLIST" in (playlist(directory) or b"")
+            # A Safari listener can join a render first requested by another
+            # browser. Both listeners share exactly one piano performance.
+            preview = None if complete_stream else LivePreview(folder, directory, self.ffmpeg)
+            if preview:
+                preview.start()
+            exported = False
+            try:
+                subprocess.run(["/usr/bin/nice", "-n", "12", self.bbpl, "-e", midi, "-o", folder],
+                               check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                               stdin=subprocess.DEVNULL, cwd=folder, timeout=max(180, track.info["seconds"] * 2))
+                exported = True
+            finally:
+                if preview:
+                    preview.finish(exported)
             out = folder / "preview.m4a"
             subprocess.run(["/usr/bin/nice", "-n", "12", self.ffmpeg, "-nostdin", "-loglevel", "error",
                             "-i", folder / "performance.wav", "-map", "0:a:0", "-map_metadata", "-1",
@@ -330,6 +363,8 @@ class Renders:
                 raise PlaybackError("试听文件不完整，请重试。")
             with self.lock:
                 os.replace(out, target)
+                if preview and not self.jobs[target]["want_live"]:
+                    shutil.rmtree(directory, ignore_errors=True)
                 self.prune(target)
 
     def run(self):
@@ -395,6 +430,9 @@ class Handler(BaseHTTPRequestHandler):
         if self.command != "HEAD":
             self.wfile.write(body)
 
+    def redirect(self, url):
+        self.headers_for(302, "text/plain", 0, Location=url)
+
     def file(self, path, mime, ranges=False, cache="private, max-age=3600"):
         with path.open("rb") as f:
             size = os.fstat(f.fileno()).st_size
@@ -422,6 +460,8 @@ class Handler(BaseHTTPRequestHandler):
     def serve(self):
         url = urlsplit(self.path).path
         site, renders = self.server.catalogue, self.server.renders
+        if self.command == "POST" and not url.startswith("/prepare/"):
+            return self.data({"error": "未找到"}, 404)
         if url.startswith("/") and url[1:] in ASSETS:
             item, mime = ASSETS[url[1:]]
             return self.file(STATIC / item, mime, cache="no-cache")
@@ -435,10 +475,13 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header("Cache-Control", "private, no-cache")
                 return self.end_headers()
             return self.data(body, cache="private, no-cache", ETag=tag)
-        match = re.fullmatch(r"/(cover|listen|midi|status)/([a-f0-9]{32})/([a-f0-9]{32,64})", url)
+        match = re.fullmatch(r"/(cover|listen|start|midi|status|prepare|hls)/([a-f0-9]{32})/"
+                             r"([a-f0-9]{32,64})(?:/(index\.m3u8|s[0-9]{6}\.ts))?", url)
         if not match:
             return self.data({"error": "未找到"}, 404)
-        kind, ident, version = match.groups()
+        kind, ident, version, part = match.groups()
+        if (kind == "hls") != bool(part):
+            return self.data({"error": "未找到"}, 404)
         site.refresh()
         if kind == "cover":
             entry = site.covers.get(ident)
@@ -460,7 +503,34 @@ class Handler(BaseHTTPRequestHandler):
                     return self.data({"state": state, "message": message})
                 if self.headers.get("Sec-Fetch-Site") == "cross-site":
                     return self.data({"error": "请从馆藏页面播放"}, 403)
-                state, message, event = renders.get(track, start=True)
+                if kind == "prepare":
+                    if self.command != "POST":
+                        return self.data({"error": "需要点播请求"}, 405, Allow="POST")
+                    state, message, _ = renders.get(track, start=True)
+                    return self.data({"state": state, "message": message}, 200 if state == "ready" else 202)
+                directory = renders.path(track).with_suffix(".hls")
+                if kind == "hls":
+                    if not directory.is_dir():
+                        return self.data({"error": "请重新打开试听"}, 404)
+                    os.utime(directory)
+                    if part == "index.m3u8":
+                        body = playlist(directory)
+                        if not body:
+                            return self.data({"error": "试听尚未就绪"}, 503)
+                        return self.data(body, mime="application/vnd.apple.mpegurl")
+                    return self.file(directory / part, "video/mp2t", ranges=True)
+                state, message, event = renders.get(track, start=True, live=kind == "start")
+                if kind == "start":
+                    tail = "/" + ident + "/" + version
+                    until = time.monotonic() + max(300, track.info["seconds"] * 3 + 180)
+                    while state in ("queued", "rendering") and time.monotonic() < until:
+                        if playlist(directory):
+                            return self.redirect("/hls" + tail + "/index.m3u8")
+                        event.wait(0.15)
+                        state, message, _ = renders.get(track)
+                    if state == "ready":
+                        return self.redirect("/listen" + tail)
+                    raise PlaybackError(message or "请重新打开试听。")
                 if state in ("queued", "rendering"):
                     if not event.wait(timeout=max(300, track.info["seconds"] * 3 + 180)):
                         raise PlaybackError("渲染仍在进行，请稍后重试。")
@@ -481,6 +551,7 @@ class Handler(BaseHTTPRequestHandler):
             self.data({"error": str(exc)}, 503)
 
     do_HEAD = do_GET
+    do_POST = do_GET
 
 
 def main():

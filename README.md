@@ -433,10 +433,14 @@ tailscale serve --bg --tcp=8788 tcp://127.0.0.1:8787
 ```
 
 Connect the phone to Tailscale and open `http://<Mac Tailscale IP>:8788/` in
-its browser. The server processes one render at a time and reuses recent
-previews from `~/Library/Caches/org.opusarc.mcat-library/`. It removes the
-temporary WAV after each render. The default preview cache target is 192 MiB.
-The first play of a longer piece can take a minute or more.
+its browser. On Safari, the first listen starts from the opening as bBpl
+renders the rest of the performance. During that first render, seeking reaches
+the audio prepared so far. Browsers without native HLS support play the full
+AAC file when it is ready.
+
+The server processes one render at a time and reuses recent previews from
+`~/Library/Caches/org.opusarc.mcat-library/`. It removes the temporary WAV after
+each render. The default preview cache target is 192 MiB.
 
 ## License
 

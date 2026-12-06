@@ -3,6 +3,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import sys
 import tempfile
 import threading
@@ -11,6 +12,7 @@ import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
+import wave
 
 try:
     import mido
@@ -121,6 +123,8 @@ class MobileLibraryTests(unittest.TestCase):
         with urlopen(host + "/midi" + tail) as result:
             self.assertEqual(result.read(), midi.read_bytes())
             self.assertIn("filename*=UTF-8''", result.headers["Content-Disposition"])
+        with urlopen(Request(host + "/prepare" + tail, data=b"", method="POST")) as result:
+            self.assertEqual(json.load(result)["state"], "ready")
         for spec, expected in [("0-1", preview[:2]), ("4-", preview[4:]), ("-3", preview[-3:])]:
             with urlopen(Request(host + "/listen" + tail, headers={"Range": "bytes=" + spec})) as result:
                 self.assertEqual((result.status, result.read()), (206, expected))
@@ -130,6 +134,25 @@ class MobileLibraryTests(unittest.TestCase):
         with self.assertRaises(HTTPError) as exc:
             urlopen(host + "/album.json")
         self.assertEqual(exc.exception.code, 404)
+        # A phone without HLS can return from the request before the piano
+        # finishes, then fetch and seek the completed file over a new connection.
+        renders.path(t).unlink()
+        release = threading.Event()
+        def slow_render(track, path):
+            self.assertTrue(release.wait(3))
+            path.write_bytes(preview)
+
+        with patch.object(renders, "render", side_effect=slow_render):
+            try:
+                with urlopen(Request(host + "/prepare" + tail, method="POST", data=b""), timeout=2) as result:
+                    self.assertEqual(result.status, 202)
+                    self.assertIn(json.load(result)["state"], ("queued", "rendering"))
+                _, _, done = renders.get(t)
+            finally:
+                release.set()
+            self.assertTrue(done.wait(3))
+        with urlopen(host + "/listen" + tail) as result:
+            self.assertEqual(result.read(), preview)
 
     def test_duplicate_listeners_share_one_render_and_cache_evicts_old_audio(self):
         self.add_midi("performance.mid", performance())
@@ -162,6 +185,44 @@ class MobileLibraryTests(unittest.TestCase):
         self.assertEqual(calls, [track.sha])
         self.assertEqual(render.get(track)[0], "ready")
         self.assertFalse(old.exists())
+
+    @unittest.skipUnless(shutil.which("ffmpeg"), "ffmpeg is required for live AAC segments")
+    def test_safari_stream_contains_the_opening_before_the_wav_is_complete(self):
+        encoded = io.BytesIO()
+        with wave.open(encoded, "wb") as wav:
+            wav.setparams((1, 2, 44100, 0, "NONE", "not compressed"))
+            wav.writeframes(b"\x08\x10" * 44100 * 12)
+        contents = encoded.getvalue()
+        folder = self.cache / "export"
+        folder.mkdir()
+        partial = folder / "performance.wav.bbpl-part"
+        # The exporter fills in the complete WAVE length before it renders.
+        partial.write_bytes(contents[:-44100 * 2 * 2])
+        preview = web.LivePreview(folder, self.cache / "early.hls", shutil.which("ffmpeg"))
+        preview.start()
+        try:
+            deadline = time.monotonic() + 8
+            listing = None
+            while time.monotonic() < deadline and not listing:
+                listing = web.playlist(preview.directory)
+                time.sleep(0.04)
+            self.assertIsNotNone(listing)
+            self.assertIn(b"#EXT-X-START:TIME-OFFSET=0", listing)
+            self.assertIn(b"s000000.ts", listing)
+            self.assertNotIn(b"#EXT-X-ENDLIST", listing)
+            with partial.open("ab") as f:
+                f.write(contents[-44100 * 2 * 2:])
+            partial.rename(folder / "performance.wav")
+        finally:
+            preview.finish(True)
+        self.assertTrue(preview.success)
+        self.assertIn(b"#EXT-X-ENDLIST", web.playlist(preview.directory))
+
+    def test_aborted_export_cannot_leave_a_finished_playlist(self):
+        preview = web.LivePreview(self.cache, self.cache / "aborted.hls", "ffmpeg")
+        preview.start()
+        self.assertFalse(preview.finish(False))
+        self.assertFalse(preview.directory.exists())
 
 
 if __name__ == "__main__":
