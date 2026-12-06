@@ -55,6 +55,41 @@ function run(argv) {
     check("unexpected extra action", {buttons: [...original, "从资料库删除"]}, [command], true);
     check("disabled confirmation", {disabled: "删除文件"}, [command], true);
 
+    function checkQualityFocus(existing) {
+        let front = false, open = existing, activations = 0, closes = 0, shortcuts = 0;
+        const group = {
+            checkboxes: () => [{attributes: {byName: () => ({value: () => "Enable Lossless Audio Checkbox"})},
+                value: () => { front = false; return 1; }}],
+            uiElements: () => [{role: () => "AXStaticText", value: () => "下载："},
+                {role: () => "AXPopUpButton", value: () => "AAC"}],
+            buttons: () => [{name: () => "取消", enabled: () => true, click: () => {
+                if (!front) throw Error("clicked in background");
+                open = false; ++closes;
+            }}]
+        };
+        const settings = {name: () => "播放", subrole: () => "AXDialog", groups: [group], sheets: [],
+            toolbars: [{buttons: {name: () => ["通用", "播放"]}}]};
+        const app = {windows: () => open ? [settings] : [], frontmost: () => front};
+        const music = {libraryPlaylists: [{}], activate: () => { ++activations; front = true; }};
+        const events = {applicationProcesses: {byName: () => app}, keystroke: () => {
+            if (!front) throw Error("shortcut sent to background");
+            open = true; ++shortcuts;
+        }};
+        const invoke = bridge(name => name === "Music" ? music : events, () => {}, {}, Date);
+        let result, error;
+        try { result = JSON.parse(invoke(["downloadQuality", "{}"])); }
+        catch (cause) { error = cause; }
+        if (existing) {
+            if (!String(error).includes("MCAT_SETTINGS_BUSY:") || !open || activations || closes || shortcuts)
+                throw Error("pre-existing settings were disturbed");
+        } else if (error || !result.enabled || result.tier !== "aac" || open || closes !== 1 ||
+                   shortcuts !== 1 || activations !== 2) {
+            throw Error("failed to recover Music focus: " + error);
+        }
+    }
+    checkQualityFocus(false);
+    checkQualityFocus(true);
+
     function checkSharePlay(label, options, expected) {
         const clicks = [], buttons = options.buttons || ["同播共享", "仅为本人开始", "取消"];
         const dialog = {subrole: () => "AXDialog", staticTexts: {value: () => [options.title || "同播共享“音乐”内容？"]},

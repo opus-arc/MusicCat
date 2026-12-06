@@ -214,18 +214,29 @@ function run(argv) {
         }
         function value(c) { return {enabled: Boolean(c.check.value()), tier: tier(c.button.value())}; }
         function same(a, b) { return a.enabled === b.enabled && a.tier === b.tier; }
+        function busy(reason) { throw Error("MCAT_SETTINGS_BUSY: " + reason); }
+        function focus() {
+            music.activate();
+            for (let i=0; i<20 && !app.frontmost(); ++i) delay(0.1);
+            if (!app.frontmost()) busy("Music did not come to the foreground");
+        }
         function close(names) {
-            const buttons = settings().groups[0].buttons().filter(b => names.includes(b.name()));
-            if (buttons.length !== 1 || !app.frontmost()) throw Error("cannot close Music playback settings");
+            if (!app.frontmost()) focus();
+            const win = settings();
+            if (!win || win.sheets.length || dialogs(app).some(w => w.name() !== win.name()))
+                busy("Music playback settings are unavailable");
+            const buttons = win.groups[0].buttons().filter(b => names.includes(b.name()) && b.enabled());
+            if (buttons.length !== 1) busy("cannot close Music playback settings");
             buttons[0].click();
             for (let i=0; i<20 && settings(); ++i) delay(0.1);
-            if (settings()) throw Error("Music playback settings are still open");
+            if (settings()) busy("Music playback settings are still open");
         }
-        if (settings() || dialogs(app).length) throw Error("close the open Music settings or dialog first");
-        music.activate();
+        if (settings() || dialogs(app).length) busy("waiting for the existing Music settings or dialog to close");
+        focus();
+        if (dialogs(app).length) busy("a Music dialog appeared before opening settings");
         se.keystroke(",", {using: "command down"});
         for (let i=0; i<20 && !settings(); ++i) delay(0.1);
-        if (!settings()) throw Error("could not open Music settings");
+        if (!settings()) busy("could not open Music settings");
         let applied = false;
         try {
             const win = settings();

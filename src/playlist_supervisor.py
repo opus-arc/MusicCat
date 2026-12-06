@@ -89,6 +89,7 @@ def supervise(command, lock_fd, delays=(5, 20, 60), work_parent=None, idle_timeo
 
     previous = {sig: signal.signal(sig, stop) for sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)}
     failures = 0
+    settings_waits = 0
     try:
         while not interrupted:
             work = tempfile.mkdtemp(prefix="playlist-", dir=work_parent) if work_parent else None
@@ -117,16 +118,23 @@ def supervise(command, lock_fd, delays=(5, 20, 60), work_parent=None, idle_timeo
                     os.close(read_fd)
             if interrupted or code in (130, -signal.SIGINT, -signal.SIGTERM, -signal.SIGHUP):
                 return 130
-            if code >= 0 and code != os.EX_TEMPFAIL:
+            if code >= 0 and code not in (os.EX_TEMPFAIL, os.EX_UNAVAILABLE):
                 return code
             if progressed:
                 failures = 0
-            if failures == len(delays):
-                print("Repeated controller failures without verified progress. Run the same playlist to resume.",
-                      file=sys.stderr, flush=True)
-                return 1
-            delay = delays[failures]
-            failures += 1
+                settings_waits = 0
+            if code == os.EX_UNAVAILABLE:
+                # Another app can hold focus or Music can have a user-owned dialog open.
+                delay = delays[min(settings_waits, len(delays) - 1)]
+                settings_waits += 1
+            else:
+                settings_waits = 0
+                if failures == len(delays):
+                    print("Repeated controller failures without verified progress. Run the same playlist to resume.",
+                          file=sys.stderr, flush=True)
+                    return 1
+                delay = delays[failures]
+                failures += 1
             print(f"Restarting playlist from verified files in {delay}s (controller exit {code}).",
                   file=sys.stderr, flush=True)
             until = time.monotonic() + delay

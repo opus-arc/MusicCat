@@ -76,6 +76,28 @@ class LongRunTests(unittest.TestCase):
         self.assertEqual(self.ledger.calls, ["c", "d"])
         self.assertFalse(edited.j["owned"])
 
+    def test_busy_settings_wait_across_restarts_without_replaying_a_write(self):
+        music = p.Music("script")
+        blocked = subprocess.CompletedProcess([], 1, "", "Error: MCAT_SETTINGS_BUSY: Music is busy (-2700)")
+        with patch.object(p.subprocess, "run", return_value=blocked) as run:
+            with self.assertRaises(p.MusicSettingsBusy):
+                music("downloadQuality", expected={"tier": "aac"}, target={"tier": "hi-res"})
+            self.assertEqual(run.call_count, 1)
+            with self.assertRaisesRegex(RuntimeError, "MCAT_SETTINGS_BUSY") as other:
+                music("evict", id="a")
+            self.assertNotIsInstance(other.exception, p.MusicSettingsBusy)
+        child = """
+import os, sys
+from pathlib import Path
+marker = Path(sys.argv[1])
+attempt = int(marker.read_text()) + 1 if marker.exists() else 1
+marker.write_text(str(attempt))
+sys.exit(os.EX_UNAVAILABLE if attempt <= 3 else 0)
+"""
+        marker = self.root / "settings-attempts"
+        code = supervisor.supervise([sys.executable, "-c", child, str(marker)], self.lock.fileno(), delays=(0,))
+        self.assertEqual((code, marker.read_text()), (0, "4"))
+
     def test_removal_timeout_after_native_success_does_not_repeat_the_action(self):
         controller = self.controller(["a", "b"])
         def music(action, **args):

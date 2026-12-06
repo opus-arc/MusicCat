@@ -114,6 +114,12 @@ and converter processes before resuming from the verified library. After
 failures with no further verified progress it backs off for 5, 20 and 60
 seconds, then reports the remaining work. Ctrl-C stops the run.
 
+If Music loses focus while mcat is closing the download preferences it
+opened, mcat brings Music forward and rechecks the window before clicking.
+When another Music settings window or dialog is already open, mcat waits
+and checks again at intervals of up to one minute. Recording resumes from
+the verified library when Music becomes available.
+
 Before starting each new recording, the controller checks free space on the
 output volume against the duration of the track and the temporary files for
 the selected mode. If space is low it records the reason, waits, and resumes

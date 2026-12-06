@@ -667,6 +667,10 @@ class MusicTimeout(RuntimeError):
     """Music did not acknowledge the Apple event before its deadline."""
 
 
+class MusicSettingsBusy(RuntimeError):
+    """Music cannot safely complete the current preferences interaction yet."""
+
+
 class ControllerRestart(Exception):
     """A recording process needs its entire private session retired before retry."""
 
@@ -694,6 +698,8 @@ class Music:
                 result = subprocess.run(command, capture_output=True, text=True, timeout=timeout)
                 if result.returncode == 0:
                     break
+                if action == "downloadQuality" and "MCAT_SETTINGS_BUSY: " in result.stderr:
+                    raise MusicSettingsBusy(result.stderr.split("MCAT_SETTINGS_BUSY: ", 1)[1].strip())
                 if not re.search(r"(?<!\d)-(1712|600|609)(?!\d)", result.stderr):
                     raise RuntimeError(result.stderr.strip() or "Music automation failed")
                 failure = result.stderr.strip()
@@ -1507,6 +1513,9 @@ if __name__ == "__main__":
     except KeyboardInterrupt:
         print("Playlist interrupted. Run the same command to resume.", file=sys.stderr)
         sys.exit(130)
+    except MusicSettingsBusy as error:
+        print("mcat: Music settings busy:", error, file=sys.stderr, flush=True)
+        sys.exit(os.EX_UNAVAILABLE)
     except (ControllerRestart, MusicTimeout, PlaylistIncomplete) as error:
         print("mcat:", error, file=sys.stderr, flush=True)
         sys.exit(os.EX_TEMPFAIL)
