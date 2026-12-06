@@ -132,7 +132,8 @@ attributed when only one request could have caused it. On restart mcat checks
 local assets and waits briefly for a previously submitted transfer before
 requesting it again. A partial package or an incomplete protected MP4 stays
 pending until its media is complete and its size has stabilized. Music manages
-the network transfer. When all slots are occupied, held tracks
+the network transfer. At the next buffer, mcat checks whether a timed-out
+transfer has finished and records it to free its slot. When all slots are occupied, held tracks
 are retried before starting more downloads. After three unsuccessful attempts
 in a run, remaining IDs stay in the journal and mcat exits with an error.
 

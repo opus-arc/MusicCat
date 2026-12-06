@@ -992,6 +992,23 @@ class DownloadWindow:
         self.plan = [i for i in self.plan if i != ident]
         self.ready.pop(ident, None)
 
+    def late_downloads(self, pending):
+        completed = set()
+        for ident, claim in self.owned.items():
+            if claim.get("path") or ident not in self.controller.j["failures"] or ident not in pending:
+                continue
+            try:
+                track = self.status(ident)
+            except (RuntimeError, subprocess.SubprocessError):
+                continue
+            if download_signature(track):
+                # Pump will check the file's stability again before playback.
+                if isinstance(self.ready.get(ident), Exception):
+                    self.ready.pop(ident)
+                completed.add(ident)
+                print(f"Late download available: {ident}", flush=True)
+        return [i for i in pending if i in completed] if completed else []
+
 
 class Playlist:
     def __init__(self, root, source, mode, batch, music, library, recorder):
@@ -1351,7 +1368,11 @@ class Playlist:
                 for i in ids:
                     pending.remove(i)
             else:
-                ids = [pending.popleft() for _ in range(min(self.batch, len(pending)))]
+                # A native transfer can finish after its timeout and occupy a slot for days.
+                ids = self.downloads.late_downloads(pending)
+                for ident in ids:
+                    pending.remove(ident)
+                ids.extend(pending.popleft() for _ in range(min(self.batch - len(ids), len(pending))))
             self.j["pending"] = ids + list(pending)
             self.save()
             self.last_error.clear()

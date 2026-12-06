@@ -248,6 +248,39 @@ class PlaylistTests(unittest.TestCase):
         self.assertIn((["b"], False), checks)
         self.assertEqual(self.ledger.calls, ["b", "a"])
 
+    def test_native_download_finishing_after_timeout_releases_its_buffer_slot(self):
+        ids = ["late", "a", "b", "c", "d", "e", "f"]
+        c = self.controller(ids, 2)
+        submissions = []
+
+        def music(action, **args):
+            if action == "download":
+                submissions.extend(args["ids"])
+                if args["ids"] == ["late"]:
+                    return {"watchErrors": False}
+            return self.music(action, **args)
+
+        def record(active, track):
+            self.ledger.record(active, track)
+            if track["id"] == "a":
+                # Music can expose an incomplete file before the asset is playable.
+                stub = self.root / "late.m4p"
+                stub.write_bytes(b"partial")
+                self.music.paths["late"] = stub
+            if track["id"] == "c":
+                self.music("download", ids=["late"])  # The original native request completes.
+
+        c.music, c.record = music, record
+        with patch.object(p, "DOWNLOAD_TIMEOUT", 0.05):
+            c.run()
+        expected = ["a", "b", "c", "late", "d", "e", "f"]
+        self.assertEqual(self.ledger.calls, expected)
+        self.assertEqual(self.music.removed, expected)
+        self.assertEqual(submissions.count("late"), 1)
+        self.assertLessEqual(self.music.max_owned, 2)
+        self.assertFalse(c.j["owned"])
+        self.assertFalse(c.j["failures"])
+
     def test_confirmed_remote_download_failure_retries_after_other_tracks(self):
         native = self.music
         submissions = []
