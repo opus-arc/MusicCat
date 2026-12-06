@@ -34,6 +34,8 @@ class PlaylistCLI(unittest.TestCase):
             (["-p", NAME, "-r"], archive),
             (["-r", "-p", NAME], archive),
             (["-r", NAME], archive),
+            (["--midi-input", "auto", "-p", NAME], midi),
+            (["-m", "--midi-input", "center"], midi),
         ]:
             with self.subTest(args=args):
                 self.check_error(args, expected)
@@ -46,9 +48,21 @@ class PlaylistCLI(unittest.TestCase):
             (["-p", NAME, "-s"], "playlist can only be used for recording"),
             (["-m", "-p", NAME, "-r"], "specify exactly one command"),
             (["-p", NAME, "extra"], "unexpected positional argument"),
+            (["-p", NAME, "--midi-input", "wide"], "expects auto, stereo or center"),
+            (["-r", "--midi-input", "center", "--midi-input", "stereo"], "duplicate --midi-input"),
+            (["--status", "--midi-eq", "piano.json"], "require a recording command"),
         ]:
             with self.subTest(args=args):
                 self.check_error(args, expected)
+
+    def test_eq_is_validated_before_recording(self):
+        with tempfile.TemporaryDirectory() as directory:
+            curve = Path(directory) / "a measured curve.json"
+            curve.write_text('{"Hz": [180, 80], "dB": [1, 2]}')
+            result = subprocess.run([BINARY, "-p", NAME, "--midi-eq", str(curve)],
+                                    capture_output=True, text=True, timeout=10)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("increasing frequencies", result.stderr)
 
 
 if __name__ == "__main__":

@@ -1,6 +1,19 @@
 #pragma once
 namespace musiccat {
 inline constexpr char kMusicAutomation[] = R"MCAT_JS(@MCAT_MUSIC_JS@)MCAT_JS";
+inline constexpr char kMidiInput[] = R"MCAT_PY(@MCAT_MIDI_INPUT_PY@
+import sys
+try:
+    if sys.argv[1] == "eq":
+        print(read_midi_eq(sys.argv[2]))
+    else:
+        source, wav, start, duration = sys.argv[2:]
+        message, settings = prepare_midi_audio(source, wav, float(start), float(duration) if duration else None)
+        print(message)
+        print(json.dumps(settings, separators=(",", ":")))
+except (OSError, ValueError, subprocess.SubprocessError) as error:
+    sys.exit(str(error))
+)MCAT_PY";
 inline constexpr char kPlaylistController[] = R"MCAT_PY(@MCAT_PLAYLIST_PY@)MCAT_PY";
 inline constexpr char kPlaylistSupervisor[] = R"MCAT_PY(@MCAT_SUPERVISOR_PY@)MCAT_PY";
 }

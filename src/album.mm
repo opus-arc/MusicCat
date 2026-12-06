@@ -223,15 +223,19 @@ fs::path recording_album_folder(const Config& config, const Metadata& m) {
 }
 
 void save_album(const Config& config, const fs::path& album, const Metadata& m,
-                const Artifacts& artifacts, bool artwork_expected) {
+                const Artifacts& artifacts, bool artwork_expected, const std::string& midi_input) {
     @autoreleasepool {
         // Fingerprint the finished files, then serialize only the index merge under the lock.
         NSMutableDictionary* files = [NSMutableDictionary dictionary];
         for (const auto& [role, path] : artifacts) {
             const auto relative = path.lexically_relative(album);
             if (relative.empty() || *relative.begin() == "..") throw std::runtime_error("artifact outside its album");
-            files[ns(role)] = @{@"path": ns(relative.generic_string()), @"size": @(fs::file_size(path)),
-                                @"sha256": ns(digest_file(path))};
+            NSMutableDictionary* file = [@{@"path": ns(relative.generic_string()), @"size": @(fs::file_size(path)),
+                                           @"sha256": ns(digest_file(path))} mutableCopy];
+            if (role == "midi" && !midi_input.empty()) {
+                file[@"input"] = parse([ns(midi_input) dataUsingEncoding:NSUTF8StringEncoding]);
+            }
+            files[ns(role)] = file;
         }
         const fs::path index = config.output / ".mcat-index";
         fs::create_directories(index);

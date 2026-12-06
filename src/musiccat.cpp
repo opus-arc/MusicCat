@@ -1167,7 +1167,12 @@ bool has_complete_midi_tracks(const std::filesystem::path& file) {
     return tracks > 0 && input.tellg() == end;
 }
 
-std::optional<std::filesystem::path> transcribe_midi(
+struct MidiArtifact {
+    std::filesystem::path path;
+    std::string input;
+};
+
+std::optional<MidiArtifact> transcribe_midi(
     const ProcessingJob& job, const std::filesystem::path& audio, const std::filesystem::path& midi_folder,
     const std::string& name, Logger& logger, double leading_trim = 0.0,
     std::optional<double> target_duration = std::nullopt) {
@@ -1180,13 +1185,29 @@ std::optional<std::filesystem::path> transcribe_midi(
         remove_temporary_file(midi, logger);
     });
 
-    std::vector<std::string> args = {"ffmpeg", "-v", "error", "-y"};
-    if (leading_trim > 0.0) args.insert(args.end(), {"-ss", std::to_string(leading_trim)});
-    args.insert(args.end(), {"-i", audio.string()});
-    if (target_duration) args.insert(args.end(), {"-t", std::to_string(*target_duration)});
-    args.insert(args.end(), {"-map", "0:a:0", "-ar", "44100", "-ac", "2", "-c:a", "pcm_s16le", wav.string()});
-    run_process(args);
+    std::string settings;
     try {
+        if (executable_exists("python3")) {
+            const auto prepared = trim(run_process({"python3", "-c", kMidiInput, "prepare", audio.string(), wav.string(),
+                std::to_string(leading_trim), target_duration ? std::to_string(*target_duration) : ""}, true,
+                std::chrono::hours(1)).output);
+            const auto newline = prepared.rfind('\n');
+            if (newline == std::string::npos) throw std::runtime_error("missing MIDI input settings");
+            logger.info(prepared.substr(0, newline));
+            settings = prepared.substr(newline + 1);
+        } else {
+            const char* mode = std::getenv("MCAT_MIDI_INPUT");
+            if ((mode && std::string_view(mode) == "center") || std::getenv("MCAT_MIDI_EQ_CURVE"))
+                throw std::runtime_error("selected MIDI processing requires python3");
+            std::vector<std::string> args{"ffmpeg", "-v", "error", "-nostdin", "-y"};
+            if (leading_trim > 0) args.insert(args.end(), {"-ss", std::to_string(leading_trim)});
+            args.insert(args.end(), {"-i", audio.string()});
+            if (target_duration) args.insert(args.end(), {"-t", std::to_string(*target_duration)});
+            args.insert(args.end(), {"-map", "0:a:0", "-ar", "44100", "-ac", "2", "-c:a", "pcm_s16le", wav.string()});
+            run_process(args);
+            logger.info("MIDI input: stereo, python3 unavailable");
+            settings = R"({"channels":"stereo"})";
+        }
         run_process({"transkun", wav.string(), midi.string()}, true, std::chrono::hours(1));
         if (!has_complete_midi_tracks(midi)) throw std::runtime_error("missing or incomplete MIDI output");
     } catch (const std::exception& exception) {
@@ -1200,7 +1221,7 @@ std::optional<std::filesystem::path> transcribe_midi(
         const auto destination = midi_folder / (stem + ".mid");
         if (publish_if_absent(midi, destination)) {
             logger.info("MIDI transcription: " + destination.string());
-            return destination;
+            return MidiArtifact{destination, settings};
         }
     }
     throw std::runtime_error("cannot allocate a MIDI filename for " + name);
@@ -1415,10 +1436,10 @@ void Processor::process(ProcessingJob job) {
     if (midi_only) {
         if (auto midi = transcribe_midi(job, job.raw_flac, midi_folder, requested_name, logger_, leading_trim, target_duration)) {
             keep_midi_cover(job, midi_folder, logger_);
-            Artifacts artifacts{{"midi", *midi}};
+            Artifacts artifacts{{"midi", midi->path}};
             const auto cover = midi_folder / "Cover.jpg";
             if (std::filesystem::is_regular_file(cover)) artifacts["cover"] = cover;
-            save_album(config_, album_folder, job.metadata, artifacts, job.artwork.has_value() || artifacts.contains("cover"));
+            save_album(config_, album_folder, job.metadata, artifacts, job.artwork.has_value() || artifacts.contains("cover"), midi->input);
         }
         return;
     }
@@ -1477,21 +1498,23 @@ void Processor::process(ProcessingJob job) {
     apply_folder_icon(album_folder, cover, logger_);
 
     Artifacts artifacts{{"m4a", final_m4a}, {"flac", final_flac}};
+    std::string midi_input;
     if (std::filesystem::is_regular_file(album_folder / "Cover.jpg")) artifacts["cover"] = album_folder / "Cover.jpg";
     if (transkun_available()) {
         try {
             const auto midi = transcribe_midi(job, final_flac, midi_folder, final_name, logger_);
             if (midi) {
-                artifacts["midi"] = *midi;
+                artifacts["midi"] = midi->path;
+                midi_input = midi->input;
                 apply_folder_icon(midi_folder, album_folder / "Cover.jpg", logger_);
-                if (auto score = transcribe_score(job, *midi, album_folder, final_name, logger_)) artifacts["score"] = *score;
+                if (auto score = transcribe_score(job, midi->path, album_folder, final_name, logger_)) artifacts["score"] = *score;
             }
         } catch (const std::exception& exception) {
             logger_.warn("Optional Transkun transcription failed: " + std::string(exception.what()));
         }
     }
 
-    save_album(config_, album_folder, job.metadata, artifacts, has_artwork || artifacts.contains("cover"));
+    save_album(config_, album_folder, job.metadata, artifacts, has_artwork || artifacts.contains("cover"), midi_input);
     std::error_code error;
     std::filesystem::remove(job.raw_flac, error);
     std::filesystem::remove(job.raw_flac.string() + ".sox.log", error);
@@ -1631,6 +1654,16 @@ for mac and apple music
     std::cout << "designed by Ziyang Tan\n\n";
 }
 
+void configure_midi_input(const std::optional<std::string>& mode, const std::optional<std::string>& eq) {
+    if (mode && setenv("MCAT_MIDI_INPUT", mode->c_str(), 1) != 0)
+        throw std::system_error(errno, std::generic_category(), "setting MIDI input mode");
+    if (eq) {
+        const auto curve = run_process({"python3", "-c", kMidiInput, "eq", *eq});
+        if (setenv("MCAT_MIDI_EQ_CURVE", trim(curve.output).c_str(), 1) != 0)
+            throw std::system_error(errno, std::generic_category(), "setting MIDI EQ");
+    }
+}
+
 void print_help() {
     std::cout << R"(
     mcat - Apple Music recording and dataset archiving CLI
@@ -1644,6 +1677,8 @@ void print_help() {
       -p, --playlist <name>     Record a playlist in order (MIDI, 2 tracks and AAC when used alone)
           --buffer-size <n>     Maximum tracks in the download buffer (3 with explicit -m or -r)
           --download-quality <q>  system, aac, lossless or hi-res (system with explicit -m or -r)
+          --midi-input <mode>   auto, stereo or center (default: auto)
+          --midi-eq <file>      Apply a measured Hz/dB curve to the Transkun input
           --record-once         Stop after one completed or rejected attempt
 
     Configuration:
@@ -1692,6 +1727,8 @@ void print_help_zh() {
       -p, --playlist <歌单名>   按歌单顺序录制。单独使用时生成 MIDI，缓冲 2 首，使用 AAC
           --buffer-size <数量>  下载缓冲的曲数上限，显式使用 -m 或 -r 时默认 3 首
           --download-quality <档位>  system、aac、lossless 或 hi-res，显式使用 -m 或 -r 时默认 system
+          --midi-input <模式>   auto、stereo 或 center，默认 auto
+          --midi-eq <文件>      将测得的 Hz/dB 均衡曲线用于 Transkun 输入
           --record-once         完成或隔离一次录音后自动退出
 
     配置:
@@ -1733,6 +1770,8 @@ void print_help_ja() {
     -p, --playlist <名前>     プレイリストを順番に録音。単独指定では MIDI、最大 2 曲、AAC
         --buffer-size <曲数>  ダウンロード保持曲数の上限（-m または -r を明示した場合は 3）
         --download-quality <品質>  system、aac、lossless、hi-res（-m または -r を明示した場合は system）
+        --midi-input <モード>  auto、stereo、center（既定は auto）
+        --midi-eq <ファイル>   測定した Hz/dB の EQ カーブを Transkun 入力に適用
     -o, --output <folder>     出力フォルダを設定
     -d, --device <name>       CoreAudio 録音デバイスを設定
     -s, --status              設定と再生状態を表示
@@ -1802,6 +1841,9 @@ void preflight(const Config& config, Logger& logger, bool probe_device,
     if (config.mode == RecordingMode::midi_only && !transkun_available()) {
         throw std::runtime_error("MIDI-only mode requires transkun on PATH. If MUSICCAT_DISABLE_TRANSKUN=1, unset it first.");
     }
+    const char* midi_input = std::getenv("MCAT_MIDI_INPUT");
+    if (midi_input && std::string_view(midi_input) == "center" && !executable_exists("python3"))
+        throw std::runtime_error("--midi-input center requires python3 on PATH");
     for (const std::string tool : {"sox", "ffmpeg", "ffprobe"}) {
         if (!executable_exists(tool)) throw std::runtime_error("required tool is not executable: " + tool);
     }

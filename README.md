@@ -137,6 +137,30 @@ transfer has finished and records it to free its slot. When all slots are occupi
 are retried before starting more downloads. After three unsuccessful attempts
 in a run, remaining IDs stay in the journal and mcat exits with an error.
 
+## Transkun input in 0.5.9
+
+`mcat -p "Opus L0"`, `mcat -m` and the MIDI stage of `mcat -r` use
+`--midi-input auto`. MusicCat measures the sum and difference of the two
+channels over the trimmed recording. A wide recording with a stable center
+feeds Transkun an equal mix of left and right. A center-dominant recording,
+substantial phase cancellation, or an inconclusive measurement selects stereo.
+Transkun runs once per take. The archive encoders read the original capture.
+
+Use `--midi-input stereo` for the original stereo conversion, or
+`--midi-input center` to select the equal mix explicitly. For an album with
+a measured tonal correction, add `--midi-eq path/to/curve.json`.
+
+    mcat -m -p "Piano recordings" --midi-input center --midi-eq piano.json
+
+The JSON file contains paired `Hz` and `dB` arrays, such as
+`{"Hz":[60,200,2000,8000],"dB":[0,2,-1,0]}`. Supply 2–128 increasing
+frequencies between 0 and 22050 Hz and gains within ±4.5 dB. The filter
+compensates its delay and preserves the input length. EQ is opt-in.
+Each new MIDI entry in `album.json` stores the selected channels and any
+EQ curve. Repair from an archived FLAC reuses these settings, including
+after the curve file has moved. Older entries without settings use the
+options on the current command. Already verified MIDIs retain their takes.
+
 ## MIDI-only recording in 0.4
 
 Run `mcat -m` (or `mcat --midi-only`), then play tracks from the beginning.

@@ -22,6 +22,7 @@ from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import contextmanager, nullcontext
 from itertools import islice
 from threading import Event
+from midi_input import prepare_midi_audio
 
 
 class ControllerStatus:
@@ -431,9 +432,10 @@ class Library:
             stage = Path(tmp) / ("result" + extension)
             if role == "midi":
                 wav = Path(tmp) / "input.wav"
-                subprocess.run(["ffmpeg", "-v", "error", "-nostdin", "-i", str(audio), "-map", "0:a:0",
-                                "-ar", "44100", "-ac", "2", "-c:a", "pcm_s16le", str(wav)],
-                               check=True, timeout=3600)
+                previous = files.get("midi")
+                saved = previous.get("input") if isinstance(previous, dict) else None
+                message, settings = prepare_midi_audio(audio, wav, saved=saved)
+                print(message, flush=True)
                 subprocess.run(["transkun", str(wav), str(stage)], check=True, timeout=3600,
                                stdout=subprocess.DEVNULL)
             elif role == "m4a":
@@ -446,6 +448,8 @@ class Library:
                                 "--composer", metadata.get("composer", ""), "--artist", metadata.get("artist", "")],
                                check=True, timeout=7200, stdout=subprocess.DEVNULL)
             spec = {"size": stage.stat().st_size, "sha256": sha256(stage), "sourceSHA256": source["sha256"]}
+            if role == "midi":
+                spec["input"] = settings
             if not artifact_ok(stage, role, spec, metadata):
                 raise ValueError("local conversion produced an invalid " + role)
             if not self.publish_recovered(album, stage, dest, role, spec, metadata):

@@ -15,7 +15,7 @@
 
 namespace musiccat {
 
-inline constexpr const char* kVersion = "0.5.8";
+inline constexpr const char* kVersion = "0.5.9";
 
 struct Metadata {
     std::string id;
@@ -182,6 +182,7 @@ private:
 };
 
 Config load_config();
+void configure_midi_input(const std::optional<std::string>& mode, const std::optional<std::string>& eq);
 void save_config(const Config& config);
 std::filesystem::path config_path();
 std::filesystem::path log_path();

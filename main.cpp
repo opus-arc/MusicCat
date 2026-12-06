@@ -26,6 +26,8 @@ struct CliOptions {
     std::optional<std::string> playlist;
     std::optional<int> batch_size;
     std::optional<std::string> quality;
+    std::optional<std::string> midi_input;
+    std::optional<std::string> midi_eq;
 };
 
 int positive_number(std::string_view input) {
@@ -73,7 +75,7 @@ int cli_entry(int argc, char* argv[]) {
     }
 
     if (options.action == Action::none) {
-        enum LongOnly { help_zh = 1000, help_ja, list_devices, record_once, models, batch_size, quality };
+        enum LongOnly { help_zh = 1000, help_ja, list_devices, record_once, models, batch_size, quality, midi_input, midi_eq };
         static const option long_options[] = {
             {"help", no_argument, nullptr, 'h'},
             {"version", no_argument, nullptr, 'v'},
@@ -83,6 +85,8 @@ int cli_entry(int argc, char* argv[]) {
             {"buffer-size", required_argument, nullptr, batch_size},
             {"batch-size", required_argument, nullptr, batch_size},
             {"download-quality", required_argument, nullptr, quality},
+            {"midi-input", required_argument, nullptr, midi_input},
+            {"midi-eq", required_argument, nullptr, midi_eq},
             {"record-once", no_argument, nullptr, record_once},
             {"output", required_argument, nullptr, 'o'},
             {"device", required_argument, nullptr, 'd'},
@@ -117,6 +121,16 @@ int cli_entry(int argc, char* argv[]) {
                         throw std::runtime_error("--download-quality expects system, aac, lossless or hi-res");
                     continue;
                 case 'h': selected = select_action(options, Action::help); break;
+                case midi_input:
+                    if (options.midi_input) throw std::runtime_error("duplicate --midi-input");
+                    options.midi_input = optarg;
+                    if (*options.midi_input != "auto" && *options.midi_input != "stereo" && *options.midi_input != "center")
+                        throw std::runtime_error("--midi-input expects auto, stereo or center");
+                    continue;
+                case midi_eq:
+                    if (options.midi_eq) throw std::runtime_error("duplicate --midi-eq");
+                    options.midi_eq = optarg;
+                    continue;
                 case 'v': selected = select_action(options, Action::version); break;
                 case 'r': selected = select_action(options, Action::record); break;
                 case 'm': selected = select_action(options, Action::midi_only); break;
@@ -150,6 +164,8 @@ int cli_entry(int argc, char* argv[]) {
         if (options.playlist && !recording) throw std::runtime_error("a playlist can only be used for recording");
         if ((options.batch_size || options.quality) && !options.playlist)
             throw std::runtime_error("download options require a playlist");
+        if ((options.midi_input || options.midi_eq) && !recording && options.action != Action::record_once)
+            throw std::runtime_error("MIDI input options require a recording command");
         if (optind != argc) {
             std::cerr << "mcat: unexpected positional argument: " << argv[optind] << '\n';
             return EXIT_FAILURE;
@@ -177,6 +193,7 @@ int cli_entry(int argc, char* argv[]) {
         return EXIT_SUCCESS;
     }
 
+    musiccat::configure_midi_input(options.midi_input, options.midi_eq);
     musiccat::Config config = musiccat::load_config();
     musiccat::Logger logger(musiccat::log_path());
     switch (options.action) {

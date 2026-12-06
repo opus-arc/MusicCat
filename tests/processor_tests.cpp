@@ -103,6 +103,8 @@ void test_midi_only(const std::filesystem::path& root, const std::filesystem::pa
                 "album.json", "Icon\r", "midi", "midi/Piano.mid", "midi/Piano (1).mid", "midi/Cover.jpg", "midi/Icon\r"},
             "keep both MIDI takes, the cover and the album metadata");
     const auto cover = album / "midi" / "Cover.jpg";
+    require(read_file(album / "album.json").find("\"channels\"") != std::string::npos,
+            "record the actual Transkun input in the MIDI take");
     require(command_output("ffprobe -v error -show_entries stream=codec_name -of csv=p=0 " +
                            quote(cover)) == "mjpeg\n", "save actual JPEG artwork in the MIDI folder");
     const auto icon_calls = [&](const std::filesystem::path& destination) {

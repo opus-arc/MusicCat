@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(MusicCat VERSION 0.5.8
+project(MusicCat VERSION 0.5.9
     DESCRIPTION "macOS Apple Music recorder with optional MIDI and MusicXML transcription"
     LANGUAGES CXX OBJCXX
 )
@@ -10,9 +10,12 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_OBJCXX_STANDARD 20)
 set(CMAKE_OBJCXX_STANDARD_REQUIRED ON)
 
-set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS src/apple_music.js src/playlist.py src/playlist_supervisor.py)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS src/apple_music.js src/playlist.py src/playlist_supervisor.py src/midi_input.py)
 file(READ src/apple_music.js MCAT_MUSIC_JS)
 file(READ src/playlist.py MCAT_PLAYLIST_PY)
+file(READ src/midi_input.py MCAT_MIDI_INPUT_PY)
+# The installed controller has no adjacent Python modules.
+string(REPLACE "from midi_input import prepare_midi_audio" "${MCAT_MIDI_INPUT_PY}" MCAT_PLAYLIST_PY "${MCAT_PLAYLIST_PY}")
 file(READ src/playlist_supervisor.py MCAT_SUPERVISOR_PY)
 configure_file(src/scripts.hpp.in generated/scripts.hpp @ONLY)
 
@@ -43,6 +46,7 @@ if(BUILD_TESTING)
     target_compile_options(musiccat_processor_tests PRIVATE -Wall -Wextra -Wpedantic)
     add_test(NAME musiccat_processor_tests COMMAND musiccat_processor_tests)
     find_package(Python3 REQUIRED COMPONENTS Interpreter)
+    add_test(NAME musiccat_midi_input_tests COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/midi_input_tests.py)
     add_test(NAME musiccat_playlist_tests COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/playlist_tests.py)
     add_test(NAME musiccat_playlist_longrun_tests COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tests/playlist_longrun_tests.py)
     add_test(NAME musiccat_playlist_cli_tests COMMAND ${Python3_EXECUTABLE} -B
