@@ -818,6 +818,48 @@ class CaptureVolume:
             self.receipt.unlink()
 
 
+def input_is_saturated(device):
+    # Sample the same named input that the recorder will open. Keep native channels and rate.
+    try:
+        probe = subprocess.run(
+            ["sox", "-q", "-D", "-t", "coreaudio", device, "-t", "raw", "-b", "16", "-L",
+             "-e", "signed-integer", "-", "trim", "0.2", "0.6"],
+            capture_output=True, timeout=8, check=True,
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        raise ControllerRestart(f"Could not check capture input {device!r}: {error}") from error
+    pcm = probe.stdout
+    if len(pcm) < 2048 or len(pcm) % 2:
+        raise ControllerRestart(f"Capture input {device!r} returned an incomplete level sample")
+    middle = (len(pcm) // 4) * 2
+    # Require sustained full-scale samples in both halves. An isolated transient can pass.
+    for part in (pcm[:middle], pcm[middle:]):
+        clipped = sum(abs(value) >= 32760 for value, in struct.iter_unpack("<h", part))
+        if clipped * 5 < len(part) // 2:
+            return False
+    return True
+
+
+def wait_for_idle_input(device, music, pump):
+    waiting = False
+    while music("state") in ("paused", "stopped"):
+        if not input_is_saturated(device):
+            if waiting:
+                print("Capture input recovered. Resuming playlist playback.", flush=True)
+            return
+        if music("state") not in ("paused", "stopped"):
+            return
+        if not waiting:
+            print(f"Waiting for capture input {device!r}: sustained clipping while Music is idle. "
+                  "The current track stays pending.", flush=True)
+        delay = 10 if waiting else 2
+        waiting = True
+        for _ in range(delay):
+            controller_status.send()
+            pump()
+            time.sleep(1)
+
+
 def capture(binary, root, device, mode, music, active, t, prefetch, prepare_volume=None, source=None):
     read_fd, write_fd = os.pipe()
     try:
@@ -1789,6 +1831,7 @@ def main(argv):
 
     def record(active, track):
         def take():
+            wait_for_idle_input(device, music, controller.downloads.pump)
             return capture(binary, root, device, mode, music, active, track,
                            controller.downloads.pump, volume.prepare, source["pid"])
         return retry_interrupted_take(track["id"], take, controller.downloads.pump)

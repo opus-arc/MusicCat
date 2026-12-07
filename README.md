@@ -133,6 +133,11 @@ When another Music settings window or dialog is already open, mcat waits
 and checks again at intervals of up to one minute. Recording resumes from
 the verified library when Music becomes available.
 
+Before starting a managed take, mcat samples the configured capture input while
+Music is idle. Sustained clipping in both halves of the sample keeps the track
+pending. Download prefetch continues during the wait, and playback resumes when
+the input clears. A brief peak or an ordinary reverberation tail passes this check.
+
 When a managed playlist needs recording, mcat acknowledges Music's minimum-volume
 startup notice before accessing playback settings. It checks Music's own volume
 after arming the capture device. If Music is muted or its volume is zero, mcat restores the last audible

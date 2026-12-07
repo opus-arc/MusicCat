@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
@@ -85,6 +86,30 @@ class LongRunTests(unittest.TestCase):
         volume.restore()
         self.assertEqual(state, {"level": 37, "muted": False})
         self.assertFalse(receipt.exists())
+
+    def test_idle_input_distinguishes_sustained_clipping_from_an_isolated_peak(self):
+        quiet = struct.pack("<h", 80) * 1024
+        clipped = struct.pack("<hh", 32767, -32768) * 512
+        for audio, expected in ((quiet * 2, False), (clipped + quiet, False), (clipped * 2, True)):
+            with self.subTest(expected=expected, first_sample=audio[:2]), patch.object(
+                p.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout=audio)
+            ) as run:
+                self.assertEqual(p.input_is_saturated("test device"), expected)
+                self.assertIn("test device", run.call_args.args[0])
+        with patch.object(p.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout=b"")):
+            with self.assertRaises(p.ControllerRestart):
+                p.input_is_saturated("test device")
+
+    def test_idle_input_rechecks_before_playback_and_keeps_prefetch_alive(self):
+        polls = []
+        with patch.object(p, "input_is_saturated", side_effect=[True, True, False]) as meter, \
+                patch.object(p.time, "sleep"):
+            p.wait_for_idle_input("test device", lambda _: "stopped", lambda: polls.append(True))
+        self.assertEqual(meter.call_count, 3)
+        self.assertEqual(len(polls), 12)
+        with patch.object(p, "input_is_saturated") as meter:
+            p.wait_for_idle_input("test device", lambda _: "playing", self.fail)
+            meter.assert_not_called()
 
     def test_lost_order_snapshot_keeps_owned_downloads_and_verified_files(self):
         first = self.controller(["a", "b", "c"])
