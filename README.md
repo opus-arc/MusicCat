@@ -42,13 +42,14 @@ complete. While it plays and transcribes, mcat asks Music to download later
 tracks in order, one transfer at a time. A size of 1 disables lookahead.
 A size of 2 allows the next track to download during the current recording.
 
-MusicCat takes the source order from Music and creates temporary playback
-playlists. With a buffer of at least two tracks, `-p`, `-m -p` and `-r -p`
+MusicCat keeps the rolling buffer in its local journal and plays each track
+from the existing Music playlist by its persistent ID. With a buffer of at least two tracks, `-p`, `-m -p` and `-r -p`
 can record the next track while one offline worker finishes the previous take.
 The recorder checks the audio and saves it with its metadata, artwork and
 SHA-256 before handing it off. Each Music download stays on disk until the
 required outputs verify. MusicCat removes verified downloads between tracks
-and audits each buffer before deleting its temporary playlist.
+and audits each buffer. When resuming an older version's run, MusicCat removes
+the temporary Music playlists recorded in that run's journal after finishing their work.
 
 Checked audio is temporary and lives under
 `<output>/.mcat-queues/<playlist ID>-<mode>.captures/`. Rerunning the same
@@ -57,7 +58,7 @@ behind, one newly completed take can wait for the worker. A one-track buffer
 processes each take before starting the next recording. MIDI-only mode keeps
 the MIDI, available cover and album metadata in the library.
 
-Prefetch can span two temporary playlists. MusicCat stops AutoPlay at track boundaries.
+Prefetch can span two consecutive buffers. MusicCat stops AutoPlay at track boundaries.
 When Music exposes its AutoPlay switch, mcat turns it off for the run and
 restores the previous setting on exit or recovery.
 Use distinct names for playlists you want to select.
@@ -101,7 +102,7 @@ metadata, allowing a reimported ID to reuse the same validated take. Legacy
 files without a verifiable identity and checksum are preserved.
 
 Only downloads acquired for this run or a resumed run are eligible for removal.
-MusicCat selects the exact track in its temporary playlist, uses Music's
+MusicCat selects the exact track in its source playlist, uses Music's
 **Remove Download** command, and checks both the cloud track state and the
 original path. Pre-existing downloads and imported originals are preserved.
 Music may ask whether to keep the original copy of a song. For a protected

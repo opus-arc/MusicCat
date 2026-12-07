@@ -11,6 +11,7 @@ function run(argv) {
         return items[0];
     }
     function owned(allowMissing) {
+        if (args.sourceOnly) throw Error("a source playlist is not a MusicCat playlist");
         if (!/^[0-9a-f]{32}$/.test(args.token)) throw Error("invalid buffer token");
         const name = "MusicCat Buffer " + args.token;
         const found = music.userPlaylists.whose({name: name})();
@@ -19,6 +20,19 @@ function run(argv) {
             (args.pid && found[0].persistentID() !== args.pid)) throw Error("buffer identity changed");
         return found[0];
     }
+    function batchItem(id) {
+        if (!args.sourceOnly) {
+            const list = owned(false);
+            return {list, track: byID(list.tracks, id)};
+        }
+        if (args.pid !== args.source || !Array.isArray(args.order) || !args.order.includes(id) ||
+            !/^[0-9a-f]{16}$/i.test(id)) throw Error("track is outside the saved playlist buffer");
+        const list = byID(music.playlists, args.source);
+        const tracks = list.tracks.whose({persistentID: id})();
+        if (tracks.length) return {list, track: tracks[0]};
+        // A user may edit the source after a download was claimed. Keep using its exact library ID.
+        return {list: library, track: byID(library.tracks, id)};
+    }
     function sourceTrack(id) {
         if (args.source) {
             try { return byID(byID(music.playlists, args.source).tracks, id, true); }
@@ -26,7 +40,7 @@ function run(argv) {
         }
         try { return byID(library.tracks, id); }
         catch (error) {
-            if (args.pid && args.token) return byID(owned(false).tracks, id);
+            if (args.pid && args.token && !args.sourceOnly) return byID(owned(false).tracks, id);
             throw error;
         }
     }
@@ -270,7 +284,7 @@ function run(argv) {
         }
     }
     function removeDownload() {
-        const buffer = owned(false), track = byID(buffer.tracks, args.id);
+        const {list, track} = batchItem(args.id), selectedListID = list.persistentID();
         if (track.class() === "sharedTrack") return "remote";
         if (!args.path || track.location().toString() !== args.path)
             throw Error("download path changed before removal");
@@ -282,7 +296,7 @@ function run(argv) {
         function checkSelection() {
             const selection = music.selection();
             if (!app.frontmost() || selection.length !== 1 || selection[0].persistentID() !== args.id ||
-                selection[0].location().toString() !== args.path || music.browserWindows[0].view.persistentID() !== args.pid)
+                selection[0].location().toString() !== args.path || music.browserWindows[0].view.persistentID() !== selectedListID)
                 throw Error("Music did not select exactly the requested buffer track");
         }
         function blocked(dialog) {
@@ -475,7 +489,7 @@ function run(argv) {
         case "downloadFailure": result = downloadFailure(); break;
         case "preparePlayback": {
             if (music.playerState() === "playing") throw Error("Music is already playing");
-            byID(owned(false).tracks, args.id);
+            batchItem(args.id);
             let before = null;
             try { before = musicSharePlayPrompts(); } catch (_) { /* Accessibility is optional for playback. */ }
             if (before && before.length) throw Error("A Music SharePlay prompt was already open before playback");
@@ -483,7 +497,7 @@ function run(argv) {
         }
         case "play": {
             if (music.playerState() === "playing") throw Error("Music is already playing");
-            music.play(byID(owned(false).tracks, args.id), {once: true}); result = true; break;
+            music.play(batchItem(args.id).track, {once: true}); result = true; break;
         }
         case "playbackPrompt": {
             if (music.playerState() === "playing") { result = "playing"; break; }
@@ -494,7 +508,7 @@ function run(argv) {
             const {window, row} = prompts[0], buttons = window.buttons(), names = buttons.map(b => b.name());
             if (names.length !== row.length - 1 || !row.slice(1).every(name => names.includes(name)))
                 throw Error("Unrecognized Music SharePlay choices");
-            byID(owned(false).tracks, args.id);
+            batchItem(args.id);
             const cancel = args.cancel === true;
             const button = buttons.find(b => b.name() === row[cancel ? row.length - 1 : 1]);
             if (!button.enabled()) { result = "waiting"; break; }
@@ -502,10 +516,12 @@ function run(argv) {
             button.click(); result = cancel ? "cancelled" : "private"; break;
         }
         case "stop": {
-            const p = owned(true);
             result = true;
+            const id = args.id || (args.sourceOnly && args.playbackID);
+            if (args.sourceOnly && (!id || (!args.naturalEnd && music.playerState() === "stopped"))) break;
+            const p = args.sourceOnly ? batchItem(id).list : owned(true);
             if (!p) break;
-            if (args.id) byID(p.tracks, args.id);
+            if (id && !args.sourceOnly) byID(p.tracks, id);
             const bufferID = p.persistentID();
             // Music can briefly report "stopped" between a finished track and its first recommendation.
             const until = Date.now() + (args.naturalEnd ? 5200 : 0);
@@ -519,21 +535,25 @@ function run(argv) {
                 let playingList = null;
                 try { playingList = music.currentPlaylist.persistentID(); } catch (_) {}
                 if (playingList === bufferID) {
+                    if (args.sourceOnly) {
+                        try { if (music.currentTrack().persistentID() !== id) break; }
+                        catch (error) { if (error.errorNumber === -1728) break; throw error; }
+                    }
                     music.stop();
-                } else if (!playingList && args.id) {
+                } else if (!playingList && id) {
                     try {
-                        const current = music.currentTrack(), id = current.persistentID();
-                        if (id === args.id) {
+                        const current = music.currentTrack(), currentID = current.persistentID();
+                        if (currentID === id) {
                             music.stop();
-                        } else if (args.naturalEnd && (!args.successor || args.successor === id) &&
-                            /^[0-9a-f]{16}$/i.test(id) && current.class().toLowerCase() === "urltrack" &&
-                            (args.successor === id || sawStop || args.observedRestart || music.playerPosition() <= 3)) {
+                        } else if (args.naturalEnd && (!args.successor || args.successor === currentID) &&
+                            /^[0-9a-f]{16}$/i.test(currentID) && current.class().toLowerCase() === "urltrack" &&
+                            (args.successor === currentID || sawStop || args.observedRestart || music.playerPosition() <= 3)) {
                             // AutoPlay can start in the middle of the recommendation. An exact successor
                             // from the worker, or a stopped-to-URL transition observed here, identifies it.
                             // Recheck both the queue and the exact item before stopping it.
                             let playlistID = null;
                             try { playlistID = music.currentPlaylist.persistentID(); } catch (_) {}
-                            if (playlistID || music.currentTrack().persistentID() !== id) { delay(0.1); continue; }
+                            if (playlistID || music.currentTrack().persistentID() !== currentID) { delay(0.1); continue; }
                             music.stop();
                             result = "autoplay";
                         } else if (!args.naturalEnd) break;

@@ -59,13 +59,15 @@ class FakeMusic:
         elif action == "evict":
             if self.block_cleanup:
                 raise RuntimeError("cleanup unavailable")
-            assert ident in self.buffers[key] and ident != "local"
+            members = args["order"] if args.get("sourceOnly") else self.buffers[key]
+            assert ident in members and ident != "local"
             assert str(self.paths[ident]) == args["path"]
             self.paths.pop(ident).unlink()
             self.removed.append(ident)
         elif action == "stop":
             pass
         elif action == "delete":
+            assert not args.get("sourceOnly")
             self.buffers.pop(key, None)
         else:
             raise AssertionError(action)
@@ -226,7 +228,7 @@ class PlaylistTests(unittest.TestCase):
         self.assertEqual(set(self.music.removed), set(ids))
         self.assertFalse(stages.files or self.music.buffers or c.j["failures"])
 
-    def test_resume_after_crossing_buffers_preserves_previous_native_list(self):
+    def test_resume_after_crossing_local_buffers_preserves_checked_audio(self):
         ids = ["a", "b", "c", "d"]
         stages = StagedTakes(self.ledger)
         c = self.controller(ids)
@@ -244,6 +246,8 @@ class PlaylistTests(unittest.TestCase):
         snapshot = json.loads(c.path.read_bytes())
         self.assertEqual(snapshot["retiring"]["order"], ids[:2])
         self.assertEqual(snapshot["active"]["order"], ids[2:])
+        self.assertEqual(snapshot["active"]["playbackID"], "c")
+        self.assertFalse(self.music.created)
         self.assertEqual(stages.files, {"b", "c"})
         stages.worker = None
         resumed = self.controller(ids)
@@ -252,6 +256,19 @@ class PlaylistTests(unittest.TestCase):
         self.assertEqual(calls, ids)
         self.assertEqual(self.music.removed, ids)
         self.assertFalse(stages.files or self.music.buffers)
+
+    def test_resumes_and_removes_an_older_native_buffer_then_uses_local_buffers(self):
+        c = self.controller(["a", "b", "c"], 1)
+        token = "a" * 32
+        self.music.buffers[token] = ["a"]
+        self.music.buffers["unrelated"] = ["user-track"]
+        c.j.update(active={"token": token, "pid": token[:16], "order": ["a"]}, pending=["a", "b", "c"])
+        c.save()
+        resumed = self.controller(["a", "b", "c"], 1)
+        resumed.run()
+        self.assertEqual(self.ledger.calls, ["a", "b", "c"])
+        self.assertEqual(self.music.buffers, {"unrelated": ["user-track"]})
+        self.assertFalse(self.music.created or resumed.j["active"])
 
     def test_single_slot_and_duplicate_catalog_recording(self):
         c = self.controller(["a", "b", "c"], 1)
@@ -300,7 +317,7 @@ class PlaylistTests(unittest.TestCase):
         self.controller(["a", "b"], 1).run()
         self.assertEqual(self.ledger.calls, ["a", "b"])
         self.assertEqual(self.music.removed, ["a", "b"])
-        self.assertEqual(len(self.music.created), 2)
+        self.assertFalse(self.music.created)
 
     def test_prefetch_during_playback_across_buffers_and_release_before_next_recording(self):
         starts, during = [], []
@@ -361,7 +378,7 @@ class PlaylistTests(unittest.TestCase):
         self.assertEqual(recorded[:2], [(old_active["token"], "b"), (old_active["token"], "c")])
         self.assertEqual(self.ledger.calls, ids)
         self.assertEqual(self.music.removed, ids)
-        self.assertEqual(len(self.music.created), 2)
+        self.assertFalse(self.music.created)
         self.assertEqual(resumed.j["owned"], {})
 
     def test_batch_audit_requeues_artifact_damaged_after_early_eviction(self):

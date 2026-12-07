@@ -16,7 +16,8 @@ function run(argv) {
         const buffer = {description: () => "MusicCat " + token, persistentID: () => pid,
             tracks: {whose: () => () => [track]}};
         const music = {libraryPlaylists: [{}], userPlaylists: {whose: () => () => [buffer]},
-            activate() {}, reveal() {}, browserWindows: [{view: {persistentID: () => pid}}],
+            playlists: {whose: () => () => [buffer]},
+            activate() {}, reveal() {}, browserWindows: [{view: {persistentID: () => options.view || pid}}],
             selection: () => requested && options.selectionChanged ? [] : [track]};
         const button = name => ({name: () => name, enabled: () => name !== options.disabled &&
             (name !== command || ++enableChecks > (options.enableAfter || 0)),
@@ -36,12 +37,16 @@ function run(argv) {
         const files = {NSFileManager: {defaultManager: {fileExistsAtPath: () => !options.noDialog}}};
         const invoke = bridge(name => name === "Music" ? music : events, () => {}, files);
         let error;
-        try { invoke(["evict", JSON.stringify({id, pid, token, path})]); }
+        try { invoke(["evict", JSON.stringify({id, pid, token, path, sourceOnly: options.sourceOnly,
+            source: pid, order: options.order || [id]})]); }
         catch (cause) { error = cause; }
         if (JSON.stringify(clicks) !== JSON.stringify(expectedClicks) || Boolean(error) !== expectError)
             throw Error(label + " clicks=" + JSON.stringify(clicks) + " error=" + error);
     }
     check("subscription file dialog", {delay: 3}, [command, "删除文件"], false);
+    check("source playlist download", {sourceOnly: true, delay: 3}, [command, "删除文件"], false);
+    check("different source selection", {sourceOnly: true, view: "AAAAAAAAAAAAAAAA"}, [], true);
+    check("track outside local buffer", {sourceOnly: true, order: []}, [], true);
     check("download sheet", {sheet: true, buttons: [command, "取消"]}, [command, command], false);
     check("selection menu enables on a later attempt", {enableAfter: 5, noDialog: true}, [command], false);
     check("no confirmation", {noDialog: true}, [command], false);
@@ -137,10 +142,11 @@ function run(argv) {
     function checkBoundary(label, options, expectedStops) {
         const next = "ABCDEF0123456789";
         let time = 0, stops = 0;
-        const track = {persistentID: () => next, class: () => time < (options.classReady || 0) ? "sharedTrack" : "urlTrack"};
+        const track = {persistentID: () => options.currentID || next, class: () => time < (options.classReady || 0) ? "sharedTrack" : "urlTrack"};
         const buffer = {description: () => "MusicCat " + token, persistentID: () => pid,
             tracks: {whose: () => () => [track]}};
         const music = {libraryPlaylists: [{}], userPlaylists: {whose: () => () => [buffer]},
+            playlists: {whose: () => () => [buffer]},
             playerState: () => stops || time < (options.startsAt || 0) ? "stopped" : "playing",
             currentPlaylist: {persistentID: () => options.list || null}, currentTrack: () => {
                 if (time < (options.missingUntil || 0)) throw Object.assign(Error("missing track"), {errorNumber: -1728});
@@ -165,6 +171,28 @@ function run(argv) {
     checkBoundary("different observed successor", {successor: "AAAAAAAAAAAAAAAA"}, 0);
     checkBoundary("already active playback", {position: 20}, 0);
     checkBoundary("interrupted capture", {naturalEnd: false}, 0);
+    const sourceBatch = {sourceOnly: true, source: pid, order: [id], list: pid, naturalEnd: false};
+    checkBoundary("exact track in source", {...sourceBatch, currentID: id}, 1);
+    checkBoundary("another track in the same source", sourceBatch, 0);
+    checkBoundary("resume with saved playback ID", {...sourceBatch, id: null, playbackID: id, currentID: id}, 1);
+    checkBoundary("idle local buffer has no playback to stop", {...sourceBatch, id: null, currentID: id}, 0);
+    function checkSourcePlayback(removed) {
+        const first = {}, duplicate = {}, libraryTrack = {}, played = [];
+        const list = {tracks: {whose: () => () => removed ? [] : [first, duplicate]}};
+        const library = {tracks: {whose: () => () => [libraryTrack]}};
+        const music = {libraryPlaylists: [library], playlists: {whose: () => () => [list]},
+            playerState: () => "stopped", play: (t, options) => played.push([t, options.once])};
+        const invoke = bridge(() => music, () => {}, {}, Date);
+        const args = JSON.stringify({...sourceBatch, id, pid, token});
+        invoke(["play", args]);
+        if (played.length !== 1 || played[0][0] !== (removed ? libraryTrack : first) || !played[0][1])
+            throw Error("wrong source track or playback mode");
+        let rejected = false;
+        try { invoke(["delete", args]); } catch (error) { rejected = String(error).includes("not a MusicCat playlist"); }
+        if (!rejected) throw Error("source playlist deletion was not rejected");
+    }
+    checkSourcePlayback(false);
+    checkSourcePlayback(true);
     function checkAutoPlay(label, options) {
         let open = options.open, enabled = true, changes = 0;
         const box = key => ({enabled: () => true, attributes: {byName: () => ({value: () => key})},

@@ -1300,8 +1300,11 @@ class Playlist:
     def dispose_list(self, key="active"):
         active = self.j.get(key)
         if active:
-            self.music("stop", **active)
-            self.music("delete", **active)
+            if not active.get("sourceOnly"):
+                self.music("stop", **active)
+                self.music("delete", **active)
+            elif active.get("playbackID"):
+                self.music("stop", **active)
             self.j[key] = None
             self.save()
 
@@ -1394,7 +1397,7 @@ class Playlist:
         self.j.pop("processing", None)
         old = self.j.get("retiring")
         if old:
-            if self.music("members", **old) == old["order"]:
+            if old.get("sourceOnly") or self.music("members", **old) == old["order"]:
                 self.finish_retiring()
             else:
                 # Recreate a buffer through the usual resume path for any remaining owned downloads.
@@ -1495,19 +1498,10 @@ class Playlist:
             return
         print("Buffer: " + " / ".join(info[i]["title"] for i in batch_ids), flush=True)
         if active is None:
-            active = {"token": uuid.uuid4().hex, "pid": None, "order": batch_ids}
+            # The buffer belongs to this journal. Play exact tracks from the user's existing playlist.
+            active = {"token": uuid.uuid4().hex, "pid": self.j["source"], "order": batch_ids, "sourceOnly": True}
             self.j["active"] = active
             self.save()
-            active["pid"] = self.music("create", **active)
-            self.save()
-            try:
-                if self.music("fill", **active, ids=batch_ids) != batch_ids:
-                    raise RuntimeError("buffer does not match requested order")
-            except (RuntimeError, subprocess.SubprocessError) as e:
-                for i in batch_ids:
-                    self.failed(i, e)
-                self.dispose_list()
-                return
 
         window = self.downloads
         def unresolved(ident):
@@ -1548,7 +1542,12 @@ class Playlist:
                         else:
                             if not self.pipeline or not self.pipeline.ready(ident):
                                 self.wait_for_space(track)
+                                if active.get("sourceOnly"):
+                                    active["playbackID"] = ident
+                                    self.save()
                                 self.record(active, track)
+                                if active.pop("playbackID", None):
+                                    self.save()
                             if self.pipeline and self.pipeline.ready(ident):
                                 # Music is stopped at the boundary. Release the previous verified
                                 # download here, then run this take alongside the following capture.
@@ -1595,7 +1594,7 @@ class Playlist:
             self.music("stop", **active)
         self.recover_captures()
         if active:
-            members = self.music("members", **active)
+            members = active["order"] if active.get("sourceOnly") else self.music("members", **active)
             # Older journals only have the pending order. A partially filled or changed list is rebuilt.
             expected = active.get("order", self.j["pending"][:len(members)])
             if (active["pid"] and members and len(members) <= self.batch and members == expected
