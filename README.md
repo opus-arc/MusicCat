@@ -160,7 +160,9 @@ to resume after interruption or a cleanup failure. If Music reports a download
 error for an identifiable request and the track is still remote, its ID goes
 to the end of the queue and frees its download slot. After an explicit network
 connection failure, MusicCat can use one unclaimed slot in a later buffer to try
-that track again after ten minutes. The journal remembers this early retry across restarts.
+that track again after ten minutes. For an identified track with Music error 7518,
+the ten-minute wait starts when another managed download reaches disk. MusicCat
+tries each unresolved track early at most once, including across restarts.
 A downloaded asset or
 an unconfirmed transfer keeps its slot. An unnamed Music error 8363 can be
 attributed when only one request could have caused it. On restart mcat checks

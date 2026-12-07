@@ -931,19 +931,28 @@ class DownloadRejected(RuntimeError):
     """Music identified a failed request and confirmed that the track is remote."""
 
 
-def transient_network_rejection(reason):
+def download_error_detail(reason):
     prefix = "Music download failed: "
     if not reason.startswith(prefix):
-        return False
+        return ""
     # Ignore the track label and the generic advice to check the network in every Music dialog.
-    detail = re.split(r'”时发生了问题。|」時發生問題。|”のダウンロード中に問題が起きました。|”\.', reason[len(prefix):],
-                      maxsplit=1)[-1].casefold()
+    return re.split(r'”时发生了问题。|」時發生問題。|”のダウンロード中に問題が起きました。|”\.',
+                    reason[len(prefix):])[-1].strip().casefold()
+
+
+def transient_network_rejection(reason):
+    detail = download_error_detail(reason)
     return any(message in detail for message in (
-        "安全网络连接意外终止", "网络连接失败", "網路連線失敗", "安全網路連線意外終止",
+        "安全网络连接意外终止", "网络连接失败", "无法接通网络", "網路連線失敗", "安全網路連線意外終止", "無法接通網路",
         "network connection was lost", "network connection failed", "network connection terminated unexpectedly",
         "not connected to the internet", "request timed out", "ネットワーク接続が切れ",
         "ネットワーク接続に失敗", "ネットワーク接続が予期せず終了",
     ))
+
+
+def unknown_download_7518(reason):
+    return re.match(r"(?:发生了?未知的?错误|發生了?未知的?錯誤|an unknown error occurred|不明なエラーが発生しました)"
+                    r"\s*[(（]\s*7518\s*[)）]", download_error_detail(reason)) is not None
 
 
 class CheckedCaptures:
@@ -1250,9 +1259,13 @@ class Playlist:
 
     def record_failure(self, ident, reason, **details):
         message = str(reason)
+        previous = self.j["failures"].get(ident, {})
         if transient_network_rejection(message):
-            previous = self.j["failures"].get(ident, {})
             details["networkRetryAt"] = previous.get("networkRetryAt", time.time() + NETWORK_RETRY_DELAY)
+        elif "networkRetryAt" in previous and (previous["networkRetryAt"] is None or previous.get("reason") == message):
+            # Keep an earned deadline through the second report of the same rejection,
+            # and a spent reservation through any subsequent error for this unresolved item.
+            details["networkRetryAt"] = previous["networkRetryAt"]
         self.j["failures"][ident] = dict(details, reason=message)
 
     def failed(self, ident, reason):
@@ -1400,6 +1413,11 @@ class Playlist:
         if signature and owned is not None and not owned.get("path"):
             owned["fileIdentity"] = self.file_identity(track["path"])
             owned["path"] = track["path"]
+            # A different requested asset has now reached disk. This also recovers
+            # 7518 entries saved by releases that didn't record a retry deadline.
+            for other, failure in self.j["failures"].items():
+                if other != ident and "networkRetryAt" not in failure and unknown_download_7518(failure.get("reason", "")):
+                    failure["networkRetryAt"] = time.time() + NETWORK_RETRY_DELAY
             self.save()
 
     def evict(self, ident, active):
@@ -1612,7 +1630,7 @@ class Playlist:
         print(f"Verified {len(self.ids)} tracks. {self.path}", flush=True)
 
 
-    def include_network_retry(self, ids, pending):
+    def include_download_retry(self, ids, pending):
         # Replace only an ordinary, unclaimed slot. Keep active transfers and held files in order.
         last = ids[-1]
         in_flight = self.downloads.job[0] if self.downloads.job else None
@@ -1620,10 +1638,14 @@ class Playlist:
             return
         now = time.time()
         for ident, failure in self.j["failures"].items():
-            if not transient_network_rejection(failure.get("reason", "")):
+            reason = failure.get("reason", "")
+            if transient_network_rejection(reason):
+                due = failure.get("networkRetryAt", 0)  # Legacy explicit network errors.
+            elif unknown_download_7518(reason):
+                due = failure.get("networkRetryAt")  # Requires a later successful native download.
+            else:
                 continue
-            due = failure.get("networkRetryAt", 0)  # Older journals recorded only the native error.
-            if (due is None or due > now or ident in self.j["owned"] or ident in self.downloads.ready
+            if (not isinstance(due, (int, float)) or due > now or ident in self.j["owned"] or ident in self.downloads.ready
                     or ident == in_flight or ident not in pending
                     or self.tries.get(ident, 0) >= 3):
                 continue
@@ -1632,7 +1654,7 @@ class Playlist:
             ids[-1] = ident
             # The next checkpoint saves the reservation and the reordered queue atomically.
             failure["networkRetryAt"] = None
-            print(f"Retrying a previously rejected Music network download: {ident}", flush=True)
+            print(f"Retrying a previously rejected Music download: {ident}", flush=True)
             return
 
     def process_batches(self, pending, resume_batch):
@@ -1669,7 +1691,7 @@ class Playlist:
                     pending.remove(ident)
                 ids.extend(pending.popleft() for _ in range(min(self.batch - len(ids), len(pending))))
                 if ids:
-                    self.include_network_retry(ids, pending)
+                    self.include_download_retry(ids, pending)
             self.j["pending"] = ids + list(pending)
             self.save()
             self.last_error.clear()

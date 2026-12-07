@@ -491,14 +491,14 @@ class PlaylistTests(unittest.TestCase):
         pending = p.deque(["c", "missed"])
         batch = ["a", "b"]
         with patch.object(p.time, "time", return_value=101):
-            controller.include_network_retry(batch, pending)
+            controller.include_download_retry(batch, pending)
         self.assertEqual(batch, ["a", "b"])
         with patch.object(p.time, "time", return_value=101 + p.NETWORK_RETRY_DELAY):
             controller.downloads.ready["b"] = {"id": "b"}
-            controller.include_network_retry(batch, pending)
+            controller.include_download_retry(batch, pending)
             self.assertEqual(batch, ["a", "b"])
             controller.downloads.ready.clear()
-            controller.include_network_retry(batch, pending)
+            controller.include_download_retry(batch, pending)
         self.assertEqual(batch, ["a", "missed"])
         self.assertEqual(list(pending), ["b", "c"])
         controller.j["pending"] = batch + list(pending)
@@ -508,8 +508,50 @@ class PlaylistTests(unittest.TestCase):
         resumed.record_failure("missed", network, stage="download")
         resumed.failed("missed", network)
         another = ["a", "b"]
-        resumed.include_network_retry(another, p.deque(["c", "missed"]))
+        resumed.include_download_retry(another, p.deque(["c", "missed"]))
         self.assertEqual(another, ["a", "b"])
+
+    def test_offline_message_and_7518_after_another_owned_download(self):
+        offline = "Music download failed: 下载“Allegro”时发生了问题。 无法接通网络。"
+        unknown = "Music download failed: 下载“无法接通网络”时发生了问题。 发生未知错误(7518)。 请检查与网络的连接。"
+        other_error = "Music download failed: 下载“发生未知错误(7518)”时发生了问题。 发生未知错误(8363)。"
+        self.assertTrue(p.transient_network_rejection(offline))
+        self.assertFalse(p.transient_network_rejection(unknown))
+        self.assertTrue(p.unknown_download_7518(unknown))
+        self.assertFalse(p.unknown_download_7518(other_error))
+        ids = ["a", "b", "missed", "other"]
+        c = self.controller(ids)
+        c.downloads = p.DownloadWindow(c, None)
+        c.j["failures"] = {"missed": {"reason": unknown}, "other": {"reason": other_error}}
+        pending = p.deque(["missed", "other"])
+        batch = ["a", "b"]
+        c.include_download_retry(batch, pending)
+        self.assertEqual(batch, ["a", "b"])
+
+        self.music("download", ids=["a"])
+        track = self.music("status", id="a")
+        signature = p.download_signature(track)
+        c.remember_download("a", track, signature)  # A pre-existing file provides no recovery evidence.
+        self.assertNotIn("networkRetryAt", c.j["failures"]["missed"])
+        c.j["owned"]["a"] = {"path": None}
+        with patch.object(p.time, "time", return_value=100):
+            c.remember_download("a", track, signature)
+            c.failed("missed", unknown)
+            c.include_download_retry(batch, pending)
+        self.assertEqual(batch, ["a", "b"])
+        self.assertNotIn("networkRetryAt", c.j["failures"]["other"])
+        self.assertEqual(c.j["failures"]["missed"]["networkRetryAt"], 100 + p.NETWORK_RETRY_DELAY)
+        c.j["pending"] = batch + list(pending)
+        c.save()
+        resumed = self.controller(ids)
+        resumed.downloads = p.DownloadWindow(resumed, None)
+        with patch.object(p.time, "time", return_value=101 + p.NETWORK_RETRY_DELAY):
+            resumed.include_download_retry(batch, pending)
+        self.assertEqual(batch, ["a", "missed"])
+        self.assertEqual(list(pending), ["b", "other"])
+        resumed.failed("missed", "download did not finish")
+        resumed.failed("missed", offline)
+        self.assertIsNone(resumed.j["failures"]["missed"]["networkRetryAt"])
 
     def test_broken_import_does_not_block_healthy_tracks(self):
         self.music.paths["old"] = self.root / "missing-original.wav"
