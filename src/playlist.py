@@ -772,6 +772,24 @@ class PlaybackInterrupted(RuntimeError):
     """Music cut off the audio of the current managed track."""
 
 
+class PlaybackPaused(PlaybackInterrupted):
+    """The player paused or stopped before the end of the take."""
+
+
+def retry_interrupted_take(ident, record_take, prefetch):
+    try:
+        return record_take()
+    except PlaybackInterrupted as error:
+        print(f"{error} during {ident}. Discarded the take. Restarting from the beginning.", flush=True)
+        if isinstance(error, PlaybackPaused):
+            # Smart Routing can send several pause commands while switching an accessory.
+            # Let that burst pass with Music stopped and the download worker still running.
+            for _ in range(5):
+                prefetch()
+                time.sleep(1)
+    return record_take()
+
+
 class CaptureVolume:
     def __init__(self, music, receipt):
         self.music = music
@@ -885,7 +903,7 @@ def capture(binary, root, device, mode, music, active, t, prefetch, prepare_volu
         if boundary == b"M":
             raise PlaybackInterrupted("Music muted")
         if boundary == b"I":
-            raise PlaybackInterrupted("Music paused or stopped early")
+            raise PlaybackPaused("Music paused or stopped early")
     finally:
         os.close(read_fd)
         try:
@@ -906,10 +924,26 @@ def capture(binary, root, device, mode, music, active, t, prefetch, prepare_volu
 
 DOWNLOAD_POLL = 1.0
 DOWNLOAD_TIMEOUT = 300
+NETWORK_RETRY_DELAY = 10 * 60
 
 
 class DownloadRejected(RuntimeError):
     """Music identified a failed request and confirmed that the track is remote."""
+
+
+def transient_network_rejection(reason):
+    prefix = "Music download failed: "
+    if not reason.startswith(prefix):
+        return False
+    # Ignore the track label and the generic advice to check the network in every Music dialog.
+    detail = re.split(r'”时发生了问题。|」時發生問題。|”のダウンロード中に問題が起きました。|”\.', reason[len(prefix):],
+                      maxsplit=1)[-1].casefold()
+    return any(message in detail for message in (
+        "安全网络连接意外终止", "网络连接失败", "網路連線失敗", "安全網路連線意外終止",
+        "network connection was lost", "network connection failed", "network connection terminated unexpectedly",
+        "not connected to the internet", "request timed out", "ネットワーク接続が切れ",
+        "ネットワーク接続に失敗", "ネットワーク接続が予期せず終了",
+    ))
 
 
 class CheckedCaptures:
@@ -1064,7 +1098,7 @@ class DownloadWindow:
             except (RuntimeError, subprocess.SubprocessError) as error:
                 if isinstance(error, DownloadRejected) and ident in self.owned and not self.owned[ident].get("path"):
                     del self.owned[ident]
-                self.controller.j["failures"][ident] = {"stage": "download", "reason": str(error)}
+                self.controller.record_failure(ident, error, stage="download")
                 self.controller.save()
                 self.ready[ident] = error
             return
@@ -1214,10 +1248,17 @@ class Playlist:
             if path is not None:
                 path.unlink(missing_ok=True)
 
+    def record_failure(self, ident, reason, **details):
+        message = str(reason)
+        if transient_network_rejection(message):
+            previous = self.j["failures"].get(ident, {})
+            details["networkRetryAt"] = previous.get("networkRetryAt", time.time() + NETWORK_RETRY_DELAY)
+        self.j["failures"][ident] = dict(details, reason=message)
+
     def failed(self, ident, reason):
         self.tries[ident] = self.tries.get(ident, 0) + 1
         self.last_error[ident] = str(reason)
-        self.j["failures"][ident] = {"attemptsThisRun": self.tries[ident], "reason": str(reason)}
+        self.record_failure(ident, reason, attemptsThisRun=self.tries[ident])
         print(f"Retry at end: {ident}: {reason}", file=sys.stderr, flush=True)
 
     def wait_for_space(self, track, *, drain=True):
@@ -1571,6 +1612,29 @@ class Playlist:
         print(f"Verified {len(self.ids)} tracks. {self.path}", flush=True)
 
 
+    def include_network_retry(self, ids, pending):
+        # Replace only an ordinary, unclaimed slot. Keep active transfers and held files in order.
+        last = ids[-1]
+        in_flight = self.downloads.job[0] if self.downloads.job else None
+        if last in self.j["owned"] or last in self.j["failures"] or last in self.downloads.ready or last == in_flight:
+            return
+        now = time.time()
+        for ident, failure in self.j["failures"].items():
+            if not transient_network_rejection(failure.get("reason", "")):
+                continue
+            due = failure.get("networkRetryAt", 0)  # Older journals recorded only the native error.
+            if (due is None or due > now or ident in self.j["owned"] or ident in self.downloads.ready
+                    or ident == in_flight or ident not in pending
+                    or self.tries.get(ident, 0) >= 3):
+                continue
+            pending.remove(ident)
+            pending.appendleft(last)
+            ids[-1] = ident
+            # The next checkpoint saves the reservation and the reordered queue atomically.
+            failure["networkRetryAt"] = None
+            print(f"Retrying a previously rejected Music network download: {ident}", flush=True)
+            return
+
     def process_batches(self, pending, resume_batch):
         promoted = set()
         while pending or resume_batch:
@@ -1604,6 +1668,8 @@ class Playlist:
                 for ident in ids:
                     pending.remove(ident)
                 ids.extend(pending.popleft() for _ in range(min(self.batch - len(ids), len(pending))))
+                if ids:
+                    self.include_network_retry(ids, pending)
             self.j["pending"] = ids + list(pending)
             self.save()
             self.last_error.clear()
@@ -1701,14 +1767,10 @@ def main(argv):
     volume = CaptureVolume(music, lockdir / "capture-volume.json")
 
     def record(active, track):
-        for attempt in range(2):
-            try:
-                return capture(binary, root, device, mode, music, active, track,
-                               controller.downloads.pump, volume.prepare, source["pid"])
-            except PlaybackInterrupted as error:
-                if attempt:
-                    raise
-                print(f"{error} during {track['id']}. Discarded the take. Restarting from the beginning.", flush=True)
+        def take():
+            return capture(binary, root, device, mode, music, active, track,
+                           controller.downloads.pump, volume.prepare, source["pid"])
+        return retry_interrupted_take(track["id"], take, controller.downloads.pump)
 
     controller = Playlist(
         root, source, mode, int(batch), music, library, record, CheckedCaptures(root, source["pid"], mode, binary),

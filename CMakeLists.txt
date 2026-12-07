@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(MusicCat VERSION 0.5.13
+project(MusicCat VERSION 0.5.14
     DESCRIPTION "macOS Apple Music recorder with optional MIDI and MusicXML transcription"
     LANGUAGES CXX OBJCXX
 )

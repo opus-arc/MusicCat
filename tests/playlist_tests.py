@@ -463,6 +463,54 @@ class PlaylistTests(unittest.TestCase):
         self.controller(["a", "b"], 1).run()
         self.assertEqual(self.music.removed, ["a", "b"])
 
+    def test_resumed_network_failure_uses_a_free_slot_and_keeps_originals(self):
+        ids = ["missed", "a", "b", "c", "d"]
+        original = self.controller(ids)
+        original.j["pending"] = ids[1:] + ["missed"]
+        original.j["failures"]["missed"] = {"attemptsThisRun": 1, "reason":
+            "Music download failed: 下载“Fugue”时发生了问题。 安全网络连接意外终止。 请检查与网络的连接。"}
+        original.save()
+        resumed = self.controller(ids)
+        resumed.run()
+        self.assertEqual(self.ledger.calls, ["a", "missed", "b", "c", "d"])
+        self.assertEqual(self.music.removed, self.ledger.calls)
+        self.assertLessEqual(self.music.max_owned, 2)
+        self.assertEqual(resumed.j["failures"], {})
+
+    def test_network_retry_waits_and_is_spent_once_across_restart(self):
+        network = "Music download failed: 网络连接失败。 请检查与网络的连接处于活跃状态，然后重试。"
+        general = "Music download failed: 下载“网络连接失败”时发生了问题。 发生未知错误(7518)。 请检查与网络的连接。"
+        self.assertFalse(p.transient_network_rejection(general))
+        self.assertFalse(p.transient_network_rejection("download did not finish"))
+        ids = ["a", "b", "c", "missed"]
+        controller = self.controller(ids)
+        controller.downloads = p.DownloadWindow(controller, None)
+        with patch.object(p.time, "time", return_value=100):
+            controller.record_failure("missed", network, stage="download")
+            controller.failed("missed", network)
+        pending = p.deque(["c", "missed"])
+        batch = ["a", "b"]
+        with patch.object(p.time, "time", return_value=101):
+            controller.include_network_retry(batch, pending)
+        self.assertEqual(batch, ["a", "b"])
+        with patch.object(p.time, "time", return_value=101 + p.NETWORK_RETRY_DELAY):
+            controller.downloads.ready["b"] = {"id": "b"}
+            controller.include_network_retry(batch, pending)
+            self.assertEqual(batch, ["a", "b"])
+            controller.downloads.ready.clear()
+            controller.include_network_retry(batch, pending)
+        self.assertEqual(batch, ["a", "missed"])
+        self.assertEqual(list(pending), ["b", "c"])
+        controller.j["pending"] = batch + list(pending)
+        controller.save()
+        resumed = self.controller(ids)
+        resumed.downloads = p.DownloadWindow(resumed, None)
+        resumed.record_failure("missed", network, stage="download")
+        resumed.failed("missed", network)
+        another = ["a", "b"]
+        resumed.include_network_retry(another, p.deque(["c", "missed"]))
+        self.assertEqual(another, ["a", "b"])
+
     def test_broken_import_does_not_block_healthy_tracks(self):
         self.music.paths["old"] = self.root / "missing-original.wav"
         c = self.controller(["old", "b"], 2)
@@ -788,6 +836,17 @@ class PlaylistTests(unittest.TestCase):
 
 
 class PlaybackStartTests(unittest.TestCase):
+    def test_pause_burst_settles_with_downloads_running_before_one_clean_retry(self):
+        for error, seconds in ((p.PlaybackPaused("Music paused"), 5), (p.PlaybackInterrupted("Music muted"), 0)):
+            events = []
+            def take():
+                events.append("capture from start")
+                raise error
+            with patch.object(p.time, "sleep", side_effect=lambda n: events.append(n)):
+                with self.assertRaises(type(error)):
+                    p.retry_interrupted_take("a", take, lambda: events.append("prefetch"))
+            self.assertEqual(events, ["capture from start"] + ["prefetch", 1] * seconds + ["capture from start"])
+
     def test_interruptions_are_reported_for_the_owned_track(self):
         for signal, message in [("M", "Music muted"), ("I", "Music paused or stopped early")]:
             with self.subTest(signal=signal), tempfile.TemporaryDirectory() as tmp:

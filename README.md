@@ -137,7 +137,9 @@ device. If Music is muted or its volume is zero, mcat restores the last audible
 level seen by the controller. It uses 75/100 when a run starts at zero. If Music
 is silenced, paused, or stopped early during managed playback, mcat discards
 that take and retries the same track from the beginning once before deferring
-it to the playlist queue. At exit it restores the setting it temporarily changed if
+it to the playlist queue. After an early pause or stop, downloads continue through
+a five-second wait before the retry so a burst of accessory pause commands can pass.
+At exit it restores the setting it temporarily changed if
 the active setting still matches its override. System output volume is independent.
 To keep Music off the speakers during Loopback capture, enable **Mute when
 capturing** on the Music source. The audio quality check also rejects a continuous
@@ -156,7 +158,10 @@ The progress journal is under `<output>/.mcat-queues/`. During a run its
 latest buffer checkpoint. The source order is stored once per run. Run the same command
 to resume after interruption or a cleanup failure. If Music reports a download
 error for an identifiable request and the track is still remote, its ID goes
-to the end of the queue and frees its download slot. A downloaded asset or
+to the end of the queue and frees its download slot. After an explicit network
+connection failure, MusicCat can use one unclaimed slot in a later buffer to try
+that track again after ten minutes. The journal remembers this early retry across restarts.
+A downloaded asset or
 an unconfirmed transfer keeps its slot. An unnamed Music error 8363 can be
 attributed when only one request could have caused it. On restart mcat checks
 local assets and waits briefly for a previously submitted transfer before
