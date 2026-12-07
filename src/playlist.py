@@ -1799,6 +1799,12 @@ def main(argv):
 
     @contextmanager
     def playback_settings(needed):
+        if needed:
+            try:
+                if music("dismissVolumeNotice"):
+                    print("Dismissed Music's minimum-volume startup notice.", flush=True)
+            except (RuntimeError, subprocess.SubprocessError) as error:
+                print(f"Could not check Music's startup notice: {error}", file=sys.stderr, flush=True)
         with download_quality(music, lockdir / "download-quality.json", quality if needed else "system"), \
                 manage_autoplay(music, lockdir / "autoplay.json", needed):
             try:

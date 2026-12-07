@@ -440,6 +440,26 @@ function run(argv) {
             result = {pid: p.persistentID(), ids: ids}; break;
         }
         case "state": result = music.playerState(); break;
+        case "dismissVolumeNotice": {
+            result = false;
+            const pending = dialogs(Application("System Events").applicationProcesses.byName("Music"));
+            if (pending.length !== 1 || pending[0].subrole() !== "AXDialog") break;
+            const notice = pending[0], text = notice.staticTexts.value();
+            const known = [
+                ["The Music volume is currently turned all the way down.", "To change the volume, drag the slider at the bottom of the Music window."],
+                ["“音乐”音量目前已调到最低。", "若要更改音量，请拖移“音乐”窗口底部滑块。"],
+                ["「音樂」音量目前已調到最低。", "若要更改音量，請拖移「音樂」視窗底部的滑桿。"],
+                ["「音樂」音量目前已調到最低。", "如要更改音量，請拖移「音樂」視窗底部的滑桿。"],
+                ["“ミュージック”の音量が最小になっています。", "音量を変更するには、ミュージックウインドウの一番下にあるつまみをドラッグします。"]
+            ];
+            if (text.length !== 2 || !known.some(([title, detail]) => text[0] === title && text[1] === detail)) break;
+            const buttons = notice.buttons();
+            if (buttons.length === 1 && ["OK", "好", "確定"].includes(buttons[0].name()) && buttons[0].enabled()) {
+                buttons[0].click();
+                result = true;
+            }
+            break;
+        }
         case "captureVolume": {
             const read = () => ({level: music.soundVolume(), muted: music.mute()});
             const previous = read(), t = args.target, e = args.expected;

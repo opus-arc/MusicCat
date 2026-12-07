@@ -133,8 +133,9 @@ When another Music settings window or dialog is already open, mcat waits
 and checks again at intervals of up to one minute. Recording resumes from
 the verified library when Music becomes available.
 
-For managed playlists, mcat checks Music's own volume after arming the capture
-device. If Music is muted or its volume is zero, mcat restores the last audible
+When a managed playlist needs recording, mcat acknowledges Music's minimum-volume
+startup notice before accessing playback settings. It checks Music's own volume
+after arming the capture device. If Music is muted or its volume is zero, mcat restores the last audible
 level seen by the controller. It uses 75/100 when a run starts at zero. If Music
 is silenced, paused, or stopped early during managed playback, mcat discards
 that take and retries the same track from the beginning once before deferring

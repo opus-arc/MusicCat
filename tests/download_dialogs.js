@@ -95,6 +95,23 @@ function run(argv) {
     checkQualityFocus(false);
     checkQualityFocus(true);
 
+    function checkVolumeNotice(lines, labels, expected, enabled = true) {
+        let clicks = 0;
+        const dialog = {subrole: () => "AXDialog", staticTexts: {value: () => lines},
+            buttons: () => labels.map(name => ({name: () => name, enabled: () => enabled, click: () => ++clicks}))};
+        const events = {applicationProcesses: {byName: () => ({windows: () => [dialog]})}};
+        const invoke = bridge(name => name === "Music" ? {libraryPlaylists: [{}]} : events, () => {}, {}, Date);
+        if (JSON.parse(invoke(["dismissVolumeNotice", "{}"])) !== expected || clicks !== Number(expected))
+            throw Error("unexpected minimum-volume notice handling: " + lines.join(" "));
+    }
+    const volumeNotice = ["“音乐”音量目前已调到最低。", "若要更改音量，请拖移“音乐”窗口底部滑块。"];
+    checkVolumeNotice(volumeNotice, ["好"], true);
+    checkVolumeNotice(["“ミュージック”の音量が最小になっています。", "音量を変更するには、ミュージックウインドウの一番下にあるつまみをドラッグします。"], ["OK"], true);
+    checkVolumeNotice(volumeNotice, ["好"], false, false);
+    checkVolumeNotice(volumeNotice, ["好", "取消"], false);
+    checkVolumeNotice([volumeNotice[0], "确定要退出吗？"], ["好"], false);
+    checkVolumeNotice(["发生了未知错误 (7518)。"], ["好"], false);
+
     function checkSharePlay(label, options, expected) {
         const clicks = [], buttons = options.buttons || ["同播共享", "仅为本人开始", "取消"];
         const dialog = {subrole: () => "AXDialog", staticTexts: {value: () => [options.title || "同播共享“音乐”内容？"]},
