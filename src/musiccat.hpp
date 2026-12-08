@@ -1,5 +1,7 @@
 #pragma once
 
+#include "snapshot_reader.hpp"
+
 #include <chrono>
 #include <condition_variable>
 #include <filesystem>
@@ -15,7 +17,7 @@
 
 namespace musiccat {
 
-inline constexpr const char* kVersion = "0.5.18";
+inline constexpr const char* kVersion = "0.5.19";
 
 struct Metadata {
     std::string id;
@@ -116,12 +118,15 @@ private:
 
 class AppleMusicClient {
 public:
-    Snapshot snapshot() const;
+    AppleMusicClient();
+    Snapshot snapshot();
     Metadata enrich_metadata(const Metadata& base) const;
     std::optional<std::filesystem::path> export_artwork(
         Metadata& expected,
         const std::filesystem::path& destination_base,
         std::string* error_message = nullptr) const;
+private:
+    SnapshotReader playback_;
 };
 
 class Recorder {

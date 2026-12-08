@@ -127,6 +127,11 @@ and converter processes before resuming from the verified library. After
 failures with no further verified progress it backs off for 5, 20 and 60
 seconds, then reports the remaining work. Ctrl-C stops the run.
 
+Playback polling reuses a compiled AppleScript in one helper process. Each
+observation has a three-second deadline. If the desktop session ends or Music
+temporarily disconnects, the playlist supervisor waits for the session and
+resumes from verified files after login.
+
 If Music loses focus while mcat is closing the download preferences it
 opened, mcat brings Music forward and rechecks the window before clicking.
 When another Music settings window or dialog is already open, mcat waits

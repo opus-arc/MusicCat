@@ -38,6 +38,23 @@ int main() {
     const auto origin = Clock::now();
 
     {
+        musiccat::SnapshotReader playback(R"AS(
+property observations : 0
+set observations to observations + 1
+if observations is 2 then error "transient query failure"
+if observations is 4 then delay 2
+return "日本語 – Allegro" & linefeed & observations
+)AS");
+        require(playback.read() == "日本語 – Allegro\n1", "read a multi-byte, multi-line playback reply");
+        require(!playback.read(), "a failed observation stays unavailable");
+        require(playback.read() == "日本語 – Allegro\n3", "reuse the helper after an AppleScript query error");
+        const auto begin = Clock::now();
+        require(!playback.read(std::chrono::milliseconds(75)), "discard a timed-out observation");
+        require(Clock::now() - begin < std::chrono::seconds(1), "enforce the read deadline");
+        require(playback.read() == "日本語 – Allegro\n1", "read from a fresh helper after timeout");
+    }
+
+    {
         musiccat::CaptureStateMachine state;
         require(state.observe(playing(0.0, origin)).kind == musiccat::DecisionKind::start,
                 "start an audible recording");

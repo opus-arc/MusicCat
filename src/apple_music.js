@@ -3,7 +3,13 @@ ObjC.import("Foundation");
 
 function run(argv) {
     const action = argv[0], args = JSON.parse(argv[1]);
-    const music = Application("Music"), library = music.libraryPlaylists[0];
+    let music;
+    try { music = Application("Music"); }
+    catch (error) {
+        if (error.errorNumber === -2700) throw Error("MCAT_APP_UNAVAILABLE: Music " + error.message);
+        throw error;
+    }
+    const library = music.libraryPlaylists[0];
     function byID(collection, id, repeated) {
         if (!/^[0-9a-f]{16}$/i.test(id)) throw Error("invalid Music persistent ID");
         const items = collection.whose({persistentID: id})();

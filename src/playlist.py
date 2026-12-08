@@ -667,6 +667,20 @@ class MusicTimeout(RuntimeError):
     """Music did not acknowledge the Apple event before its deadline."""
 
 
+class MusicSessionUnavailable(Exception):
+    """A missing desktop session or disconnected Music process affects the whole queue."""
+
+
+def music_session_unavailable(message):
+    return bool("MCAT_APP_UNAVAILABLE:" in message or
+                re.search(r"\(-(600|609|10814)\)|Application can['’]t be found\.?\s*\(-2700\)", message, re.I))
+
+
+def has_music_console():
+    # A locked screen retains its console owner. Logout and Fast User Switching change it.
+    return sys.platform != "darwin" or os.stat("/dev/console").st_uid == os.getuid()
+
+
 class MusicSettingsBusy(RuntimeError):
     """Music cannot safely complete the current preferences interaction yet."""
 
@@ -700,13 +714,15 @@ class Music:
                     break
                 if action == "downloadQuality" and "MCAT_SETTINGS_BUSY: " in result.stderr:
                     raise MusicSettingsBusy(result.stderr.split("MCAT_SETTINGS_BUSY: ", 1)[1].strip())
-                if not re.search(r"(?<!\d)-(1712|600|609)(?!\d)", result.stderr):
+                if not music_session_unavailable(result.stderr) and not re.search(r"(?<!\d)-1712(?!\d)", result.stderr):
                     raise RuntimeError(result.stderr.strip() or "Music automation failed")
                 failure = result.stderr.strip()
             except subprocess.TimeoutExpired:
                 failure = "timed out"
             target = args.get("id") or args.get("pid") or args.get("name") or ""
             if attempt + 1 == attempts:
+                if music_session_unavailable(failure):
+                    raise MusicSessionUnavailable(f"Music {action} {target}: {failure}")
                 raise MusicTimeout(f"Music {action} {target}: {failure}")
             time.sleep(2 ** attempt)
         value = json.loads(result.stdout)
@@ -1825,6 +1841,8 @@ def main(argv):
         controller_status.send()
     music = Music(script)
     lockdir = Path.home() / "Library/Application Support/MusicCat"
+    if not has_music_console():
+        raise MusicSessionUnavailable("waiting for this user's macOS desktop session")
     source = music("source", name=name)
     library = Library(root, mode, requirements(mode))
     volume = CaptureVolume(music, lockdir / "capture-volume.json")
@@ -1862,7 +1880,7 @@ def main(argv):
             unwinding = sys.exc_info()[0] is not None
             try:
                 music("stop", **controller.j["active"])
-            except (RuntimeError, subprocess.SubprocessError) as error:
+            except (RuntimeError, MusicSessionUnavailable, subprocess.SubprocessError) as error:
                 if not unwinding:
                     raise
                 print(f"Could not stop the active Music buffer: {error}", file=sys.stderr)
@@ -1884,6 +1902,9 @@ if __name__ == "__main__":
         sys.exit(130)
     except MusicSettingsBusy as error:
         print("mcat: Music settings busy:", error, file=sys.stderr, flush=True)
+        sys.exit(os.EX_UNAVAILABLE)
+    except MusicSessionUnavailable as error:
+        print("mcat: Music session unavailable:", error, file=sys.stderr, flush=True)
         sys.exit(os.EX_UNAVAILABLE)
     except (ControllerRestart, MusicTimeout, PlaylistIncomplete) as error:
         print("mcat:", error, file=sys.stderr, flush=True)

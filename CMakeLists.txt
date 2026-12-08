@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(MusicCat VERSION 0.5.18
+project(MusicCat VERSION 0.5.19
     DESCRIPTION "macOS Apple Music recorder with optional MIDI and MusicXML transcription"
     LANGUAGES CXX OBJCXX
 )
@@ -21,6 +21,7 @@ configure_file(src/scripts.hpp.in generated/scripts.hpp @ONLY)
 
 add_library(musiccat_core STATIC
     src/musiccat.cpp
+    src/snapshot_reader.cpp
     src/musiccat.hpp
     src/album.mm
 )

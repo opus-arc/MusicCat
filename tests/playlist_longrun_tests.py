@@ -63,6 +63,25 @@ class LongRunTests(unittest.TestCase):
                 music("evict", id="track")
             self.assertEqual(run.call_count, 1)
 
+    def test_session_loss_waits_for_login_and_preserves_track_retries(self):
+        music = p.Music("script")
+        missing = subprocess.CompletedProcess([], 1, "", "execution error: Error: Application can't be found. (-2700)")
+        with patch.object(p.time, "sleep"), patch.object(p.subprocess, "run", return_value=missing) as run:
+            with self.assertRaises(p.MusicSessionUnavailable):
+                music("source", name="test")
+            self.assertEqual(run.call_count, 3)
+            run.reset_mock()
+            with self.assertRaises(p.MusicSessionUnavailable):
+                music("evict", id="a")
+            self.assertEqual(run.call_count, 1)
+        self.assertTrue(p.music_session_unavailable("MCAT_APP_UNAVAILABLE: Music (-2700)"))
+        self.assertFalse(p.music_session_unavailable("buffer identity changed (-2700)"))
+        self.assertFalse(p.music_session_unavailable("Not authorized to send Apple events (-1743)"))
+        with patch.object(p, "has_music_console", return_value=False), patch.object(p.Music, "__call__") as event:
+            with self.assertRaises(p.MusicSessionUnavailable):
+                p.main(["mcat", str(self.root), "device", "m", "test", "2", "system", "script"])
+            event.assert_not_called()
+
     def test_capture_volume_recovers_zero_and_mute_and_respects_external_changes(self):
         state = {"level": 61, "muted": False}
         receipt = self.root / "capture-volume.json"

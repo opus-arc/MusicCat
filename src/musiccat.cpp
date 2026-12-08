@@ -860,13 +860,15 @@ void Logger::print_tail(std::size_t lines) const {
     for (std::size_t index = first; index < content.size(); ++index) std::cout << content[index] << '\n';
 }
 
-Snapshot AppleMusicClient::snapshot() const {
+AppleMusicClient::AppleMusicClient() : playback_(kLiveSnapshotScript) {}
+
+Snapshot AppleMusicClient::snapshot() {
     Snapshot snapshot;
     try {
-        const auto result = run_process({"/usr/bin/osascript", "-e", kLiveSnapshotScript}, true,
-                                        std::chrono::seconds(3));
+        const auto result = playback_.read();
         snapshot.observed_at = std::chrono::steady_clock::now();
-        const auto fields = split(trim(result.output), kFieldSeparator);
+        if (!result) return snapshot;
+        const auto fields = split(trim(*result), kFieldSeparator);
         if (fields.size() < 3 || fields[0] != "1") return snapshot;
         snapshot.query_ok = true;
         snapshot.music_running = fields[1] == "1";
