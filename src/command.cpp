@@ -72,12 +72,14 @@ pid_t spawn(const std::vector<std::string>& args, int writer, const std::filesys
     return pid;
 }
 
-void watch(int queue, uintptr_t id, short filter, unsigned flags) {
+bool watch(int queue, uintptr_t id, short filter, unsigned flags) {
     struct kevent change;
     EV_SET(&change, id, filter, EV_ADD | EV_CLEAR, flags, 0, nullptr);
     int n;
     do { n = kevent(queue, &change, 1, nullptr, 0, nullptr); } while (n < 0 && errno == EINTR);
-    if (n < 0 && !(filter == EVFILT_PROC && errno == ESRCH)) check(errno, "register child event");
+    if (n < 0 && filter == EVFILT_PROC && errno == ESRCH) return false;
+    if (n < 0) check(errno, "register child event");
+    return true;
 }
 
 void drain(int fd, std::string& output, CommandOutput mode) {
@@ -120,7 +122,7 @@ CommandResult run_process(const std::vector<std::string>& args, bool require_suc
     std::string output;
     bool reaped = false;
     try {
-        watch(events.fd, static_cast<uintptr_t>(child), EVFILT_PROC, NOTE_EXIT);
+        bool recheck_status = !watch(events.fd, static_cast<uintptr_t>(child), EVFILT_PROC, NOTE_EXIT);
         const auto deadline = Clock::now() + timeout;
         while (!reaped) {
             pid_t observed;
@@ -132,12 +134,19 @@ CommandResult run_process(const std::vector<std::string>& args, bool require_suc
             reaped = observed == child;
             drain(reader.fd, output, mode);
             if (reaped) break;
-            const auto left = std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - Clock::now()).count();
-            if (left <= 0) throw std::runtime_error(args.front() + " timed out");
-            const timespec limit{static_cast<time_t>(left / 1000000000), static_cast<long>(left % 1000000000)};
+            auto remaining = deadline - Clock::now();
+            if (remaining <= Clock::duration::zero()) throw std::runtime_error(args.front() + " timed out");
+            // Darwin can deliver the last exit or pipe EOF event before waitpid
+            // exposes the status. An EV_CLEAR notification need not fire again.
+            if (recheck_status)
+                remaining = std::min(remaining, Clock::duration(std::chrono::milliseconds(250)));
+            const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(remaining).count();
+            const timespec limit{static_cast<time_t>(ns / 1000000000), static_cast<long>(ns % 1000000000)};
             struct kevent event;
             const int n = kevent(events.fd, nullptr, 0, &event, 1, &limit);
             if (n < 0 && errno != EINTR) check(errno, "wait for child event");
+            if (n > 0 && (event.filter == EVFILT_PROC || (event.flags & EV_EOF)))
+                recheck_status = true;
         }
     } catch (...) {
         if (!reaped) {

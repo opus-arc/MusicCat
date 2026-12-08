@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(MusicCat VERSION 0.5.25
+project(MusicCat VERSION 0.5.26
     DESCRIPTION "macOS Apple Music recorder with optional MIDI and MusicXML transcription"
     LANGUAGES CXX OBJCXX
 )
@@ -41,6 +41,13 @@ if(BUILD_TESTING)
     add_executable(musiccat_command_tests tests/command_tests.cpp)
     target_link_libraries(musiccat_command_tests PRIVATE musiccat_core)
     add_test(NAME musiccat_command_tests COMMAND musiccat_command_tests)
+
+    add_library(musiccat_delayed_exit_fixture OBJECT src/command.cpp)
+    target_include_directories(musiccat_delayed_exit_fixture PUBLIC src)
+    target_compile_definitions(musiccat_delayed_exit_fixture PRIVATE waitpid=mcat_test_waitpid)
+    add_executable(musiccat_delayed_exit_tests tests/delayed_exit_tests.cpp)
+    target_link_libraries(musiccat_delayed_exit_tests PRIVATE musiccat_delayed_exit_fixture)
+    add_test(NAME musiccat_delayed_exit_tests COMMAND musiccat_delayed_exit_tests)
 
     add_executable(musiccat_state_tests tests/state_machine_tests.cpp)
     target_link_libraries(musiccat_state_tests PRIVATE musiccat_core)
