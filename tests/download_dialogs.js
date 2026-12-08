@@ -10,14 +10,14 @@ function run(argv) {
 
     function check(label, options, expectedClicks, expectError) {
         const path = options.path || "/test/music.movpkg", clicks = [];
-        let requested = false, polls = 0, enableChecks = 0;
+        let requested = false, polls = 0, enableChecks = 0, activations = 0;
         const track = {class: () => "fileTrack", persistentID: () => id, location: () => path,
             cloudStatus: () => options.cloud || "subscription"};
         const buffer = {description: () => "MusicCat " + token, persistentID: () => pid,
             tracks: {whose: () => () => [track]}};
         const music = {libraryPlaylists: [{}], userPlaylists: {whose: () => () => [buffer]},
             playlists: {whose: () => () => [buffer]},
-            activate() {}, reveal() {}, browserWindows: [{view: {persistentID: () => options.view || pid}}],
+            activate() { ++activations; }, reveal() {}, browserWindows: [{view: {persistentID: () => options.view || pid}}],
             selection: () => requested && options.selectionChanged ? [] : [track]};
         const button = name => ({name: () => name, enabled: () => name !== options.disabled &&
             (name !== command || ++enableChecks > (options.enableAfter || 0)),
@@ -40,7 +40,8 @@ function run(argv) {
         try { invoke(["evict", JSON.stringify({id, pid, token, path, sourceOnly: options.sourceOnly,
             source: pid, order: options.order || [id]})]); }
         catch (cause) { error = cause; }
-        if (JSON.stringify(clicks) !== JSON.stringify(expectedClicks) || Boolean(error) !== expectError)
+        if (JSON.stringify(clicks) !== JSON.stringify(expectedClicks) || Boolean(error) !== expectError ||
+            (options.existing && (activations || !String(error).includes("MCAT_CLEANUP_DIALOG:"))))
             throw Error(label + " clicks=" + JSON.stringify(clicks) + " error=" + error);
     }
     check("subscription file dialog", {delay: 3}, [command, "删除文件"], false);
@@ -59,6 +60,27 @@ function run(argv) {
     check("unrelated dialog with same buttons", {title: "删除所选文件？"}, [command], true);
     check("unexpected extra action", {buttons: [...original, "从资料库删除"]}, [command], true);
     check("disabled confirmation", {disabled: "删除文件"}, [command], true);
+
+    const playbackNotice = ["複数のデバイスで音楽を再生しようとしています。",
+        "ファミリープランでは、最大6人まで同時に音楽をストリーミングできます。"];
+    function checkCleanupNotice(text, names, count, enabled, frontmost, expectedClicks) {
+        const clicks = [];
+        const dialog = {subrole: () => "AXDialog", staticTexts: {value: () => text},
+            buttons: () => names.map(name => ({name: () => name, enabled: () => enabled, click: () => clicks.push(name)}))};
+        const app = {windows: () => Array(count).fill(dialog), frontmost: () => frontmost};
+        const invoke = bridge(name => name === "Music" ? {libraryPlaylists: [{}]} :
+            {applicationProcesses: {byName: () => app}}, () => {}, {});
+        const state = JSON.parse(invoke(["cleanupDialog", "{}"]));
+        if (state !== (count ? "waiting" : "clear") || JSON.stringify(clicks) !== JSON.stringify(expectedClicks))
+            throw Error("cleanup dialog: " + JSON.stringify([state, clicks]));
+    }
+    checkCleanupNotice(playbackNotice, ["OK"], 0, true, true, []);
+    checkCleanupNotice(playbackNotice, ["好"], 1, true, true, ["好"]);
+    checkCleanupNotice(playbackNotice, ["OK", "Continue"], 1, true, true, []);
+    checkCleanupNotice(["Different notice"], ["OK"], 1, true, true, []);
+    checkCleanupNotice(playbackNotice, ["OK"], 2, true, true, []);
+    checkCleanupNotice(playbackNotice, ["OK"], 1, false, true, []);
+    checkCleanupNotice(playbackNotice, ["OK"], 1, true, false, []);
 
     function checkQualityFocus(existing, request = {}) {
         let front = false, open = existing, activations = 0, closes = 0, shortcuts = 0;

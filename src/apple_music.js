@@ -175,7 +175,7 @@ function run(argv) {
         return byID(music.playlists, args.source);
     }
     function downloadFailure() {
-        const buffer = downloadScope(), app = Application("System Events").applicationProcesses.byName("Music");
+        const app = Application("System Events").applicationProcesses.byName("Music");
         const pending = dialogs(app);
         if (pending.length !== 1) return null;
         const dialog = pending[0], buttons = dialog.buttons();
@@ -187,6 +187,7 @@ function run(argv) {
         const message = texts[0].normalize("NFC");
         const matches = name => templates.some(t => message.startsWith(t.replace("%", () => name.normalize("NFC"))));
         const emptyName = args.allowBlank !== false && args.ids.length === 1 && matches("") && /[（(]8363[）)]/.test(texts[0]);
+        const buffer = downloadScope();
         const failed = args.ids.filter(id => {
             const track = byID(buffer.tracks, id, true), title = track.name();
             if (emptyName || (title && matches(title))) return true;
@@ -294,12 +295,40 @@ function run(argv) {
                 close(["Cancel","取消","キャンセル"]);
         }
     }
+    function dialogText(dialog) {
+        return dialog.staticTexts.value().filter(t => typeof t === "string" && t.trim()).join(" ").trim();
+    }
+    function cleanupDialog() {
+        const app = Application("System Events").applicationProcesses.byName("Music");
+        const pending = dialogs(app);
+        if (!pending.length) return "clear";
+        if (pending.length === 1 && app.frontmost()) {
+            const dialog = pending[0], buttons = dialog.buttons();
+            const notice = "複数のデバイスで音楽を再生しようとしています。" +
+                           "ファミリープランでは、最大6人まで同時に音楽をストリーミングできます。";
+            if (dialogText(dialog).replace(/\s/g, "") === notice && buttons.length === 1 &&
+                ["OK", "好", "確定", "确定"].includes(buttons[0].name()) && buttons[0].enabled())
+                buttons[0].click();
+        }
+        return "waiting"; // Observe the window closing before attempting cleanup again.
+    }
     function removeDownload() {
         const {list, track} = batchItem(args.id), selectedListID = list.persistentID();
         if (track.class() === "sharedTrack") return "remote";
         if (!args.path || track.location().toString() !== args.path)
             throw Error("download path changed before removal");
         const se = Application("System Events"), app = se.applicationProcesses.byName("Music");
+        function blocked(dialog) {
+            let text;
+            try { text = dialogText(dialog); }
+            catch (error) { if (![-1719, -1728].includes(error.errorNumber)) throw error; }
+            throw Error("MCAT_CLEANUP_DIALOG: " + (text || "Music dialog open"));
+        }
+        function checkDialogs() {
+            const pending = dialogs(app);
+            if (pending.length) blocked(pending[0]);
+        }
+        checkDialogs();
         music.activate();
         music.reveal(track);
         for (let i = 0; i < 15 && (!app.frontmost() || !app.windows.length); ++i) delay(0.1);
@@ -310,12 +339,7 @@ function run(argv) {
                 selection[0].location().toString() !== args.path || music.browserWindows[0].view.persistentID() !== selectedListID)
                 throw Error("Music did not select exactly the requested buffer track");
         }
-        function blocked(dialog) {
-            const message = dialog.staticTexts.value().filter(t => typeof t === "string" && t.trim()).join(" ");
-            throw Error("Music download cleanup is blocked by a dialog" + (message ? ": " + message : ""));
-        }
-        const existing = dialogs(app);
-        if (existing.length) blocked(existing[0]);
+        checkDialogs();
         checkSelection();
         const songNames = ["Song", "歌曲", "曲"];
         const removeNames = ["Remove Download", "移除下载", "移除下載項目", "移除下載", "ダウンロードしたものを削除", "ダウンロードを削除"];
@@ -325,13 +349,13 @@ function run(argv) {
         let requested = false;
         for (let attempt = 0; attempt < 3 && !requested; ++attempt) {
             if (attempt) {
+                checkDialogs();
                 music.activate();
                 music.reveal(track);
             }
             delay(0.2);
+            checkDialogs();
             checkSelection();
-            const pending = dialogs(app);
-            if (pending.length) blocked(pending[0]);
             bar.click();
             try {
                 for (let poll = 0; poll < 4 && app.frontmost(); ++poll) {
@@ -358,7 +382,6 @@ function run(argv) {
             }
             const dialog = pending[0];
             if (pending.length !== 1) blocked(dialog);
-            checkSelection();
             const buttons = dialog.buttons();
             let confirm = buttons.filter(b => removeNames.includes(b.name()));
             if (!confirm.length && track.cloudStatus() === "subscription" && /\.(movpkg|m4p)$/i.test(args.path)) {
@@ -375,6 +398,7 @@ function run(argv) {
                 if (prompt) confirm = buttons.filter(b => b.name() === prompt[2]);
             }
             if (confirm.length !== 1 || !confirm[0].enabled() || !app.frontmost()) blocked(dialog);
+            checkSelection();
             confirm[0].click();
             break;
         }
@@ -596,6 +620,13 @@ function run(argv) {
             break;
         }
         case "evict": result = removeDownload(); break;
+        case "cleanupDialog":
+            try { result = cleanupDialog(); }
+            catch (error) {
+                if (![-1719, -1728].includes(error.errorNumber)) throw error;
+                result = "waiting"; // Accessibility elements can disappear as the dialog closes.
+            }
+            break;
         case "delete": {
             const p = owned(true);
             if (p) music.delete(p);

@@ -154,6 +154,14 @@ class LongRunTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "MCAT_SETTINGS_BUSY") as other:
                 music("evict", id="a")
             self.assertNotIsInstance(other.exception, p.MusicSettingsBusy)
+        dialog = subprocess.CompletedProcess([], 1, "", "Error: MCAT_CLEANUP_DIALOG: Music notice (-2700)")
+        with patch.object(p.subprocess, "run", return_value=dialog) as run:
+            with self.assertRaisesRegex(p.MusicCleanupBlocked, "Music notice"):
+                music("evict", id="a")
+            self.assertEqual(run.call_count, 1)
+            with self.assertRaises(RuntimeError) as other:
+                music("status", id="a")
+            self.assertNotIsInstance(other.exception, p.MusicCleanupBlocked)
         child = """
 import os, sys
 from pathlib import Path

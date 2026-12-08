@@ -707,6 +707,10 @@ class MusicSettingsBusy(RuntimeError):
     """Music cannot safely complete the current preferences interaction yet."""
 
 
+class MusicCleanupBlocked(RuntimeError):
+    """An open Music dialog must clear before download removal can continue."""
+
+
 class ControllerRestart(Exception):
     """A recording process needs its entire private session retired before retry."""
 
@@ -736,6 +740,8 @@ class Music:
                     break
                 if action == "downloadQuality" and "MCAT_SETTINGS_BUSY: " in result.stderr:
                     raise MusicSettingsBusy(result.stderr.split("MCAT_SETTINGS_BUSY: ", 1)[1].strip())
+                if action == "evict" and "MCAT_CLEANUP_DIALOG: " in result.stderr:
+                    raise MusicCleanupBlocked(result.stderr.split("MCAT_CLEANUP_DIALOG: ", 1)[1].strip())
                 if not music_session_unavailable(result.stderr) and not re.search(r"(?<!\d)-1712(?!\d)", result.stderr):
                     raise RuntimeError(result.stderr.strip() or "Music automation failed")
                 failure = result.stderr.strip()
@@ -1136,8 +1142,10 @@ class DownloadWindow:
                 print(f"Requested download: {ident}", flush=True)
         deadline = time.monotonic() + DOWNLOAD_TIMEOUT
         last_error = ""
-        while time.monotonic() < deadline:
-            if self.cancel.wait(DOWNLOAD_POLL):
+        delay = DOWNLOAD_POLL
+        idle_polls = 0
+        while (remaining := deadline - time.monotonic()) > 0:
+            if self.cancel.wait(min(delay, remaining)):
                 raise RuntimeError("prefetch interrupted")
             if watch_errors:
                 try:
@@ -1150,11 +1158,19 @@ class DownloadWindow:
                 track = self.status(ident)
             except (RuntimeError, subprocess.SubprocessError) as error:
                 last_error = str(error)
-                continue
-            current = download_signature(track)
-            if current and current == signature:
-                return track, current, already_local
+                current = None
+            else:
+                current = download_signature(track)
+                if current and current == signature:
+                    return track, current, already_local
             signature = current
+            if current:
+                idle_polls = 0
+                delay = DOWNLOAD_POLL
+            else:
+                idle_polls += 1
+                if idle_polls >= 3:
+                    delay = min(2 * delay, 16 * DOWNLOAD_POLL)
         raise RuntimeError("download did not finish" + (": " + last_error if last_error else ""))
 
     def pump(self):
@@ -1539,6 +1555,22 @@ class Playlist:
                 raise RuntimeError("Pause or stop Music before resuming download cleanup")
             try:
                 self.music("evict", **active, id=ident, path=original)
+            except MusicCleanupBlocked as error:
+                reason = str(error)
+                self.j["failures"][ident] = {"stage": "waitingForMusicDialog", "reason": reason}
+                self.save()
+                print(f"{ident}: waiting for the Music dialog to close: {reason}", flush=True)
+                delay = 5
+                while True:
+                    controller_status.send()
+                    try:
+                        if self.music("cleanupDialog") == "clear":
+                            break
+                    except MusicTimeout:
+                        pass
+                    time.sleep(delay)
+                    delay = min(60, delay * 2)
+                continue  # Recheck the download identity, recording and player after the wait.
             except MusicTimeout:
                 # The native command may already have removed the file. Observe its effect first.
                 if music_session_locked():

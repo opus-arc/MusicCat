@@ -144,6 +144,12 @@ When another Music settings window or dialog is already open, mcat waits
 and checks again at intervals of up to one minute. Recording resumes from
 the verified library when Music becomes available.
 
+If a Music dialog interrupts download cleanup, mcat keeps the verified take and
+waits in the same session. It rechecks the recording and the downloaded file
+before retrying removal. It can acknowledge the Japanese multi-device playback
+notice when the only button is OK. Dialogs that offer a playback or account
+choice stay open for the user.
+
 Before starting a managed take, mcat samples the configured capture input while
 Music is idle. Sustained clipping in both halves of the sample keeps the track
 pending. Download prefetch continues during the wait, and playback resumes when
@@ -187,7 +193,9 @@ attributed when only one request could have caused it. On restart mcat checks
 local assets and waits briefly for a previously submitted transfer before
 requesting it again. A partial package or an incomplete protected MP4 stays
 pending until its media is complete and its size has stabilized. Music manages
-the network transfer. At the next buffer, mcat checks whether a timed-out
+the network transfer. While a download stays pending, mcat gradually spaces its
+checks up to 16 seconds apart. Once a complete asset appears, it checks again
+one second later. At the next buffer, mcat checks whether a timed-out
 transfer has finished and records it to free its slot. When all slots are occupied, held tracks
 are retried before starting more downloads. After three unsuccessful attempts
 in a run, remaining IDs stay in the journal and mcat exits with an error.

@@ -650,6 +650,108 @@ class PlaylistTests(unittest.TestCase):
         self.assertEqual(self.music.removed, ["a", "b"])
         self.assertEqual(controller.j["failures"], {})
 
+    def test_cleanup_waits_without_reissuing_the_command(self):
+        controller = self.controller(["a"], 1)
+        pending = iter(["waiting", "waiting", "clear"])
+        removals = []
+        def music(action, **args):
+            if action == "cleanupDialog":
+                self.assertEqual(controller.j["failures"]["a"]["stage"], "waitingForMusicDialog")
+                return next(pending)
+            if action == "evict":
+                removals.append(args["id"])
+                if len(removals) == 1:
+                    raise p.MusicCleanupBlocked("Music notice")
+            return self.music(action, **args)
+        controller.music = music
+        controller.run()
+        self.assertEqual(removals, ["a", "a"])
+        self.assertEqual(self.music.removed, ["a"])
+        self.assertEqual(self.ledger.calls, ["a"])
+        self.assertFalse(controller.j["owned"])
+        self.assertFalse(controller.j["failures"])
+
+    def test_dialog_after_removal_reconciles_without_another_click(self):
+        controller = self.controller(["a"], 1)
+        def music(action, **args):
+            if action == "cleanupDialog":
+                return "clear"
+            result = self.music(action, **args)
+            if action == "evict":
+                raise p.MusicCleanupBlocked("another Music dialog")
+            return result
+        controller.music = music
+        controller.run()
+        self.assertEqual(self.music.removed, ["a"])
+        self.assertEqual(self.ledger.calls, ["a"])
+        self.assertFalse(controller.j["owned"])
+
+    def test_cleanup_dialog_interruption_and_changed_recording(self):
+        controller = self.controller(["a"], 1)
+        def music(action, **args):
+            if action == "evict":
+                raise p.MusicCleanupBlocked("choose a plan")
+            if action == "cleanupDialog":
+                raise KeyboardInterrupt
+            return self.music(action, **args)
+        controller.music = music
+        with self.assertRaises(KeyboardInterrupt):
+            controller.run()
+        journal = json.loads(controller.path.read_bytes())
+        self.assertEqual(journal["failures"]["a"]["stage"], "waitingForMusicDialog")
+        self.assertIn("a", journal["owned"])
+        def clear_after_damage(action, **args):
+            if action == "cleanupDialog":
+                self.ledger.done.remove("a")
+                return "clear"
+            return music(action, **args)
+        controller.music = clear_after_damage
+        controller.evict("a", controller.j["active"])
+        self.assertEqual(self.music.removed, [])
+        self.assertIn("a", controller.j["owned"])
+        self.controller(["a"], 1).run()
+        self.assertEqual(self.ledger.calls, ["a", "a"])
+        self.assertEqual(self.music.removed, ["a"])
+
+    def test_stalled_download_polling_backs_off_then_confirms_promptly(self):
+        for available_at in (1, 180, None):
+            with self.subTest(available_at=available_at):
+                now = 0
+                probes = []
+                ident = str(available_at)
+                controller = self.controller([ident])
+                def music(action, **args):
+                    if action == "download":
+                        return {"watchErrors": True}
+                    if action == "downloadFailure":
+                        return None
+                    if action == "status":
+                        probes.append(now)
+                        if available_at and now >= available_at and ident not in self.music.paths:
+                            self.music("download", ids=[ident])
+                    return self.music(action, **args)
+                def advance(seconds):
+                    nonlocal now
+                    now += seconds
+                    return False
+                controller.music = music
+                window = p.DownloadWindow(controller, None)
+                remote = self.music("status", id=ident)
+                with patch.object(p, "DOWNLOAD_POLL", 1), patch.object(p, "DOWNLOAD_TIMEOUT", 300), \
+                        patch.object(p.time, "monotonic", side_effect=lambda: now), \
+                        patch.object(window.cancel, "wait", side_effect=advance):
+                    if available_at:
+                        track, signature, _ = window.fetch(ident, remote, True, False, True)
+                        self.assertEqual(track["id"], ident)
+                        self.assertTrue(signature)
+                        self.assertEqual(probes[-1] - probes[-2], 1)
+                        self.assertLessEqual(now, available_at + 17)
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, "download did not finish"):
+                            window.fetch(ident, remote, True, False, True)
+                        self.assertEqual(now, 300)
+                        self.assertLessEqual(len(probes), 26)
+
     def test_album_repair_and_same_size_corruption(self):
         album = self.root / "Mcat Library" / "Album"
         folder = album / "midi"
