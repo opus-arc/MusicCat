@@ -1,5 +1,6 @@
 #include "musiccat.hpp"
 #include "album.hpp"
+#include "command.hpp"
 #include "scripts.hpp"
 #include <mach-o/dyld.h>
 
@@ -39,11 +40,6 @@ namespace {
 constexpr char kFieldSeparator = 30;
 constexpr double kAlignmentSafetySeconds = 0.150;
 constexpr double kPositionAlignedTailSeconds = 0.050;
-
-struct CommandResult {
-    int status = -1;
-    std::string output;
-};
 
 std::filesystem::path home_path() {
     const char* value = std::getenv("HOME");
@@ -108,92 +104,6 @@ std::string file_timestamp() {
     std::ostringstream out;
     out << std::put_time(&local, "%Y%m%d-%H%M%S");
     return out.str();
-}
-
-CommandResult run_process(const std::vector<std::string>& arguments, bool require_success = true,
-                          std::chrono::milliseconds timeout = std::chrono::minutes(10)) {
-    if (arguments.empty()) throw std::runtime_error("empty process invocation");
-
-    int pipe_fds[2]{};
-    if (pipe(pipe_fds) != 0) {
-        throw std::runtime_error("pipe failed: " + std::string(std::strerror(errno)));
-    }
-
-    const pid_t child = fork();
-    if (child < 0) {
-        close(pipe_fds[0]);
-        close(pipe_fds[1]);
-        throw std::runtime_error("fork failed: " + std::string(std::strerror(errno)));
-    }
-
-    if (child == 0) {
-        setpgid(0, 0);
-        sigset_t empty_mask;
-        sigemptyset(&empty_mask);
-        pthread_sigmask(SIG_SETMASK, &empty_mask, nullptr);
-        close(pipe_fds[0]);
-        const int null_fd = open("/dev/null", O_RDONLY);
-        if (null_fd >= 0) {
-            dup2(null_fd, STDIN_FILENO);
-            if (null_fd != STDIN_FILENO) close(null_fd);
-        }
-        dup2(pipe_fds[1], STDOUT_FILENO);
-        dup2(pipe_fds[1], STDERR_FILENO);
-        close(pipe_fds[1]);
-
-        std::vector<char*> argv;
-        argv.reserve(arguments.size() + 1);
-        for (const auto& argument : arguments) argv.push_back(const_cast<char*>(argument.c_str()));
-        argv.push_back(nullptr);
-        execvp(argv[0], argv.data());
-        _exit(127);
-    }
-
-    close(pipe_fds[1]);
-    const int original_flags = fcntl(pipe_fds[0], F_GETFL, 0);
-    fcntl(pipe_fds[0], F_SETFL, original_flags | O_NONBLOCK);
-    std::string output;
-    std::array<char, 4096> buffer{};
-    int wait_status = 0;
-    bool child_finished = false;
-    const auto deadline = std::chrono::steady_clock::now() + timeout;
-    while (true) {
-        while (true) {
-            const ssize_t count = read(pipe_fds[0], buffer.data(), buffer.size());
-            if (count > 0) {
-                output.append(buffer.data(), static_cast<std::size_t>(count));
-                continue;
-            }
-            if (count < 0 && errno == EINTR) continue;
-            break;
-        }
-        if (!child_finished) {
-            const pid_t result = waitpid(child, &wait_status, WNOHANG);
-            if (result == child || (result < 0 && errno == ECHILD)) child_finished = true;
-        }
-        if (child_finished) {
-            const ssize_t final_count = read(pipe_fds[0], buffer.data(), buffer.size());
-            if (final_count > 0) {
-                output.append(buffer.data(), static_cast<std::size_t>(final_count));
-                continue;
-            }
-            break;
-        }
-        if (std::chrono::steady_clock::now() >= deadline) {
-            kill(-child, SIGKILL);
-            kill(child, SIGKILL);
-            while (waitpid(child, &wait_status, 0) < 0 && errno == EINTR) {}
-            close(pipe_fds[0]);
-            throw std::runtime_error(arguments.front() + " timed out");
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-    }
-    close(pipe_fds[0]);
-    const int status = WIFEXITED(wait_status) ? WEXITSTATUS(wait_status) : 128;
-    if (require_success && status != 0) {
-        throw std::runtime_error(arguments.front() + " failed (exit " + std::to_string(status) + "): " + trim(output));
-    }
-    return {status, output};
 }
 
 bool executable_exists(const std::string& name) {
@@ -324,7 +234,7 @@ struct CaptureLevels {
 };
 
 CaptureLevels audio_levels(const std::filesystem::path& file, double trim_seconds, double duration) {
-    std::vector<std::string> args = {"ffmpeg", "-hide_banner"};
+    std::vector<std::string> args = {"ffmpeg", "-hide_banner", "-nostats"};
     if (trim_seconds > 0.0) {
         args.insert(args.end(), {"-ss", std::to_string(trim_seconds)});
     }
@@ -494,6 +404,9 @@ std::string reason_slug(std::string value) {
 }
 
 const char* kLiveSnapshotScript = R"APPLESCRIPT(
+property cachedID : ""
+property cachedFields : {}
+
 on safeText(v)
     try
         if v is missing value then return ""
@@ -521,13 +434,17 @@ on joinFields(valuesList)
 end joinFields
 
 tell application "Music"
-    if not running then return my joinFields({"1", "0", "stopped"})
+    if not running then
+        set my cachedID to ""
+        return my joinFields({"1", "0", "stopped"})
+    end if
     set stateValue to player state as text
     set positionValue to "0"
-    try
-        set positionValue to player position as text
-    end try
     if stateValue is not "playing" and stateValue is not "paused" then
+        set my cachedID to ""
+        try
+            set positionValue to player position as text
+        end try
         return my joinFields({"1", "1", stateValue, positionValue})
     end if
     set t to current track
@@ -535,17 +452,27 @@ tell application "Music"
     try
         set idValue to my safeText(persistent ID of t)
     end try
-    set titleValue to my safeText(name of t)
-    set artistValue to my safeText(artist of t)
-    set albumValue to my safeText(album of t)
-    set durationValue to "0"
-    try
-        set durationValue to duration of t as text
-    end try
-    set locationValue to ""
-    try
-        set locationValue to my safePath(location of t)
-    end try
+    if idValue is not "" and idValue is my cachedID then
+        set fixedFields to my cachedFields
+    else
+        set titleValue to my safeText(name of t)
+        set artistValue to my safeText(artist of t)
+        set albumValue to my safeText(album of t)
+        set durationValue to "0"
+        try
+            set durationValue to duration of t as text
+        end try
+        set locationValue to ""
+        try
+            set locationValue to my safePath(location of t)
+        end try
+        set fixedFields to {idValue, titleValue, artistValue, albumValue, durationValue, locationValue}
+        set my cachedID to ""
+        if idValue is not "" and titleValue is not "" and durationValue is not "0" then
+            set my cachedFields to fixedFields
+            set my cachedID to idValue
+        end if
+    end if
     set silentOutput to "0"
     if mute or sound volume is 0 then set silentOutput to "1"
     -- Read position last. Metadata access can take hundreds of milliseconds;
@@ -554,7 +481,7 @@ tell application "Music"
     try
         set positionValue to player position as text
     end try
-    return my joinFields({"1", "1", stateValue, positionValue, idValue, titleValue, artistValue, albumValue, durationValue, locationValue, silentOutput})
+    return my joinFields({"1", "1", stateValue, positionValue} & fixedFields & {silentOutput})
 end tell
 )APPLESCRIPT";
 
@@ -1007,24 +934,8 @@ void Recorder::start(const std::string& device, const std::filesystem::path& out
     if (pid_ > 0) throw std::runtime_error("recorder is already running");
     std::filesystem::create_directories(output.parent_path());
     const auto log = output.string() + ".sox.log";
-    const pid_t child = fork();
-    if (child < 0) throw std::runtime_error("cannot start SoX: " + std::string(std::strerror(errno)));
-    if (child == 0) {
-        setpgid(0, 0);
-        sigset_t empty_mask;
-        sigemptyset(&empty_mask);
-        pthread_sigmask(SIG_SETMASK, &empty_mask, nullptr);
-        const int input_fd = open("/dev/null", O_RDONLY);
-        const int null_fd = open("/dev/null", O_WRONLY);
-        const int log_fd = open(log.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0644);
-        if (input_fd >= 0) dup2(input_fd, STDIN_FILENO);
-        if (null_fd >= 0) dup2(null_fd, STDOUT_FILENO);
-        if (log_fd >= 0) dup2(log_fd, STDERR_FILENO);
-        execlp("sox", "sox", "--buffer", "131072", "--no-show-progress", "-V2", "-t", "coreaudio", device.c_str(),
-               "-b", "24", "-c", "2", "-G", output.c_str(), static_cast<char*>(nullptr));
-        _exit(127);
-    }
-    pid_ = child;
+    pid_ = start_recorder_process({"sox", "--buffer", "131072", "--no-show-progress", "-V2", "-t", "coreaudio", device,
+                                   "-b", "24", "-c", "2", "-G", output.string()}, log);
     std::this_thread::sleep_for(std::chrono::milliseconds(300));
     int status = 0;
     const pid_t result = waitpid(pid_, &status, WNOHANG);
@@ -1225,7 +1136,7 @@ std::optional<PublishedFile> transcribe_midi(
             logger.info("MIDI input: stereo, python3 unavailable");
             settings = R"({"channels":"stereo"})";
         }
-        run_process({"transkun", wav.string(), midi.string()}, true, std::chrono::hours(1));
+        run_process({"transkun", wav.string(), midi.string()}, true, std::chrono::hours(1), CommandOutput::diagnostic_tail);
         if (!has_complete_midi_tracks(midi)) throw std::runtime_error("missing or incomplete MIDI output");
     } catch (const std::exception& exception) {
         logger.warn("Transkun failed for " + job.metadata.title + ": " + exception.what());
@@ -1337,7 +1248,7 @@ std::optional<std::filesystem::path> transcribe_score(const ProcessingJob& job, 
     try {
         run_process({"midiscribe", midi.string(), score.string(), "--title", job.metadata.title,
                      "--composer", job.metadata.composer, "--artist", job.metadata.artist},
-                    true, std::chrono::hours(2));
+                    true, std::chrono::hours(2), CommandOutput::diagnostic_tail);
         if (!std::filesystem::is_regular_file(score) || std::filesystem::file_size(score) == 0) {
             throw std::runtime_error("midiscribe did not create a MusicXML file");
         }
@@ -1895,7 +1806,7 @@ void list_audio_devices() {
 }
 
 void preflight(const Config& config, Logger& logger, bool probe_device,
-               bool require_music_access) {
+               bool require_music_access, bool managed_take) {
     if (config.mode == RecordingMode::midi_only && !transkun_available()) {
         throw std::runtime_error("MIDI-only mode requires transkun on PATH. If MUSICCAT_DISABLE_TRANSKUN=1, unset it first.");
     }
@@ -1905,7 +1816,7 @@ void preflight(const Config& config, Logger& logger, bool probe_device,
     for (const std::string tool : {"sox", "ffmpeg", "ffprobe"}) {
         if (!executable_exists(tool)) throw std::runtime_error("required tool is not executable: " + tool);
     }
-    if (!audio_device_available(config.device)) {
+    if (!managed_take && !audio_device_available(config.device)) {
         throw std::runtime_error(
             "configured CoreAudio input device '" + config.device +
             "' is not currently registered. If it is a Loopback virtual device, open Loopback "
@@ -1957,7 +1868,8 @@ void run_diagnostics(const Config& config, Logger& logger) {
 }
 
 void run_playlist(const Config& config, Logger& logger, const std::string& name, int batch_size, const std::string& quality) {
-    preflight(config, logger, false, true);
+    // The supervised source lookup also handles a temporarily unavailable Music session.
+    preflight(config, logger, false, false);
     uint32_t size = 0;
     _NSGetExecutablePath(nullptr, &size);
     std::vector<char> executable(size);
@@ -1990,7 +1902,7 @@ bool run_service(const Config& config, Logger& logger, bool stop_after_first_att
         throw std::runtime_error("failed to block process signals");
     }
 
-    preflight(config, logger, false, false);
+    preflight(config, logger, false, false, !expected_id.empty());
     print_logo_and_version();
     if (expected_id.empty()) {
         logger.info("MusicCat is listening. Play an Apple Music track from its beginning (Ctrl-C exits).");
@@ -2282,7 +2194,10 @@ bool run_service(const Config& config, Logger& logger, bool stop_after_first_att
                 }
             }
 
-            std::this_thread::sleep_for(std::chrono::milliseconds(expected_id.empty() ? 350 : 150));
+            const bool near_boundary = !expected_id.empty() &&
+                (!active_job || snapshot.state != PlayerState::playing || snapshot.position_seconds < 5.0 ||
+                 snapshot.position_seconds + 5.0 >= snapshot.metadata.duration_seconds);
+            std::this_thread::sleep_for(std::chrono::milliseconds(near_boundary ? 150 : 350));
         }
     } catch (...) {
         service_error = std::current_exception();

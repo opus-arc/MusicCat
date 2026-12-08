@@ -81,7 +81,7 @@ class CaptureLedger:
         self.fail = {}
         self.local_errors = {}
 
-    def verify(self, ident, rebuild=False):
+    def verify(self, ident, rebuild=False, *, fresh=False):
         return ident in self.done
 
     def identify(self, ident, store, *, recorded=False):
@@ -727,6 +727,8 @@ class PlaylistTests(unittest.TestCase):
             nonlocal state
             self.assertEqual(action, "downloadQuality")
             if "target" in args:
+                if args.get("restore") and state != args["expected"]:
+                    return state
                 self.assertEqual(state, args["expected"])
                 state = args["target"]
                 writes.append(state)

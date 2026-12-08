@@ -60,7 +60,7 @@ function run(argv) {
     check("unexpected extra action", {buttons: [...original, "从资料库删除"]}, [command], true);
     check("disabled confirmation", {disabled: "删除文件"}, [command], true);
 
-    function checkQualityFocus(existing) {
+    function checkQualityFocus(existing, request = {}) {
         let front = false, open = existing, activations = 0, closes = 0, shortcuts = 0;
         const group = {
             checkboxes: () => [{attributes: {byName: () => ({value: () => "Enable Lossless Audio Checkbox"})},
@@ -82,7 +82,7 @@ function run(argv) {
         }};
         const invoke = bridge(name => name === "Music" ? music : events, () => {}, {}, Date);
         let result, error;
-        try { result = JSON.parse(invoke(["downloadQuality", "{}"])); }
+        try { result = JSON.parse(invoke(["downloadQuality", JSON.stringify(request)])); }
         catch (cause) { error = cause; }
         if (existing) {
             if (!String(error).includes("MCAT_SETTINGS_BUSY:") || !open || activations || closes || shortcuts)
@@ -94,6 +94,7 @@ function run(argv) {
     }
     checkQualityFocus(false);
     checkQualityFocus(true);
+    checkQualityFocus(false, {restore: true, expected: {enabled: true, tier: "lossless"}, target: {enabled: true, tier: "hi-res"}});
 
     function checkVolumeNotice(lines, labels, expected, enabled = true) {
         let clicks = 0;
@@ -122,6 +123,7 @@ function run(argv) {
         const buffer = {persistentID: () => pid, description: () => "MusicCat " + token,
             tracks: {whose: () => () => options.missing ? [] : [{}]}};
         const music = {libraryPlaylists: [{}], userPlaylists: {whose: () => () => [buffer]},
+            soundVolume: () => 65, mute: () => false,
             playerState: () => options.playing ? "playing" : "stopped", play: () => clicks.push("play")};
         const events = {applicationProcesses: {byName: name => {
             if (name === "Music") return {windows: () => options.inMusic ? windows : []};
@@ -151,9 +153,9 @@ function run(argv) {
     checkSharePlay("track left the buffer", {missing: true}, ["error", []]);
     checkSharePlay("another track is playing", {playing: true}, ["playing", []]);
     checkSharePlay("preexisting Music prompt", {action: "preparePlayback"}, ["error", []]);
-    checkSharePlay("prepare an ordinary start", {action: "preparePlayback", windows: 0}, [{watchSharePlay: true}, []]);
+    checkSharePlay("prepare an ordinary start", {action: "preparePlayback", windows: 0}, [{watchSharePlay: true, volume: {level: 65, muted: false}}, []]);
     checkSharePlay("prepare without Accessibility", {action: "preparePlayback", unavailable: true},
-        [{watchSharePlay: false}, []]);
+        [{watchSharePlay: false, volume: {level: 65, muted: false}}, []]);
     checkSharePlay("send the play event", {action: "play", windows: 0}, [true, ["play"]]);
 
     function checkBoundary(label, options, expectedStops) {

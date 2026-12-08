@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 
 
 def session_members(session):
@@ -159,10 +160,22 @@ def main():
         try:
             work_parent = Path(sys.argv[3]) / ".mcat-work"  # controller source, executable, output
             work_parent.mkdir(parents=True, exist_ok=True)
-            return supervise([sys.executable, "-c", *sys.argv[1:]], lock.fileno(), work_parent=work_parent)
+            # The playback settings span every controller retry under this Music lock.
+            os.environ["MCAT_SETTINGS_SESSION"] = uuid.uuid4().hex
+            code = supervise([sys.executable, "-c", *sys.argv[1:]], lock.fileno(), work_parent=work_parent)
         finally:
-            awake.terminate()
-            awake.wait(timeout=5)
+            cleanup = 0
+            try:
+                if any((directory / name).is_file() for name in ("download-quality.json", "autoplay.json", "capture-volume.json")):
+                    cleanup = subprocess.run([sys.executable, "-c", sys.argv[1], "--restore-playback-settings",
+                                              sys.argv[-1]], timeout=40).returncode
+            except (OSError, subprocess.TimeoutExpired) as error:
+                print(f"Music playback settings restoration remains pending: {error}", file=sys.stderr, flush=True)
+                cleanup = os.EX_TEMPFAIL
+            finally:
+                awake.terminate()
+                awake.wait(timeout=5)
+        return code or cleanup
 
 
 if __name__ == "__main__":

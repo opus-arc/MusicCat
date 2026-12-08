@@ -55,6 +55,19 @@ return "日本語 – Allegro" & linefeed & observations
     }
 
     {
+        musiccat::SnapshotReader unavailable(R"AS(
+property attempts : 0
+set attempts to attempts + 1
+if attempts < 3 then error "not available yet"
+return attempts as text
+)AS");
+        require(!unavailable.read() && !unavailable.read(), "observe repeated session failures");
+        require(!unavailable.read(), "hold off further Apple events after repeated failures");
+        std::this_thread::sleep_for(std::chrono::milliseconds(550));
+        require(unavailable.read() == "3", "poll again after backoff");
+    }
+
+    {
         musiccat::CaptureStateMachine state;
         require(state.observe(playing(0.0, origin)).kind == musiccat::DecisionKind::start,
                 "start an audible recording");

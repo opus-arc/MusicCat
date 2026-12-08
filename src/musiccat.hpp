@@ -17,7 +17,7 @@
 
 namespace musiccat {
 
-inline constexpr const char* kVersion = "0.5.19";
+inline constexpr const char* kVersion = "0.5.20";
 
 struct Metadata {
     std::string id;
@@ -203,7 +203,7 @@ void print_status(const Config& config);
 void print_model_status();
 void list_audio_devices();
 void preflight(const Config& config, Logger& logger, bool probe_device,
-               bool require_music_access);
+               bool require_music_access, bool managed_take = false);
 std::optional<std::string> capture_input_issue(const std::filesystem::path& diagnostics);
 bool run_service(const Config& config, Logger& logger, bool stop_after_first_attempt = false,
                  const std::string& expected_id = {}, int ready_fd = -1,

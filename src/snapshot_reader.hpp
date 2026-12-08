@@ -20,11 +20,14 @@ public:
 private:
     bool start();
     void close_session(bool graceful);
+    std::optional<std::string> unavailable();
 
     std::string script_;
     int socket_ = -1;
     pid_t child_ = -1;
     unsigned requests_ = 0;
+    unsigned failures_ = 0;
+    std::chrono::steady_clock::time_point retry_at_{};
 };
 
 } // namespace musiccat

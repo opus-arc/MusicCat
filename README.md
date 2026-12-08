@@ -67,7 +67,10 @@ Use distinct names for playlists you want to select.
 AAC 256 kbps), `lossless` (ALAC up to 24-bit/48 kHz), or `hi-res` (ALAC up to
 24-bit/192 kHz). The source determines the available resolution. An explicit
 tier uses Music’s Playback settings for new downloads, then restores the
-previous setting. Restoration is journaled for interrupted runs. Previously
+previous setting when the foreground playlist command finishes or is stopped. Automatic
+controller retries share that override and the AutoPlay setting. A saved receipt is
+reconciled after an unexpected exit. With `system`, a fresh run never opens
+Music’s audio quality preferences. Previously
 downloaded tracks play at their existing quality.
 
 Each album has an `album.json` in both recording modes, including ordinary
@@ -128,7 +131,10 @@ failures with no further verified progress it backs off for 5, 20 and 60
 seconds, then reports the remaining work. Ctrl-C stops the run.
 
 Playback polling reuses a compiled AppleScript in one helper process. Each
-observation has a three-second deadline. If the desktop session ends or Music
+observation has a three-second deadline. While a track plays, mcat checks its ID,
+position, playback state and audibility, and reuses the stable track tags. It checks
+more frequently around the beginning and end of managed takes. Repeated unavailable
+queries back off up to four seconds. If the desktop session ends or Music
 temporarily disconnects, the playlist supervisor waits for the session and
 resumes from verified files after login.
 

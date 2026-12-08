@@ -113,10 +113,20 @@ void SnapshotReader::close_session(bool graceful) {
 
 SnapshotReader::~SnapshotReader() { close_session(true); }
 
+std::optional<std::string> SnapshotReader::unavailable() {
+    if (failures_ < 5) ++failures_;
+    if (failures_ >= 2) {
+        retry_at_ = Clock::now() + std::chrono::milliseconds(500 << (failures_ - 2));
+        if (failures_ == 3) close_session(false); // Rebind a disconnected Music target.
+    }
+    return std::nullopt;
+}
+
 std::optional<std::string> SnapshotReader::read(std::chrono::milliseconds timeout) {
+    if (Clock::now() < retry_at_) return std::nullopt;
     // Bound scripting-engine memory in continuous, multi-day listening sessions.
     if (requests_ == 1024) close_session(true);
-    if (socket_ < 0 && !start()) return std::nullopt;
+    if (socket_ < 0 && !start()) return unavailable();
     ++requests_;
     const auto deadline = Clock::now() + timeout;
     ssize_t sent;
@@ -127,13 +137,16 @@ std::optional<std::string> SnapshotReader::read(std::chrono::milliseconds timeou
         const auto end = header.data() + header.size();
         const auto parsed = std::from_chars(header.data(), end, size, 16);
         if (parsed.ec == std::errc{} && parsed.ptr == end && size <= 1024 * 1024) {
-            if (!size) return std::nullopt;
+            if (!size) return unavailable();
             std::string reply(size, '\0');
-            if (read_exact(socket_, reply.data(), reply.size(), deadline)) return reply;
+            if (read_exact(socket_, reply.data(), reply.size(), deadline)) {
+                failures_ = 0;
+                return reply;
+            }
         }
     }
     close_session(false);
-    return std::nullopt;
+    return unavailable();
 }
 
 } // namespace musiccat

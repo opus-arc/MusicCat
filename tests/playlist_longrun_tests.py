@@ -166,6 +166,134 @@ sys.exit(os.EX_UNAVAILABLE if attempt <= 3 else 0)
         code = supervisor.supervise([sys.executable, "-c", child, str(marker)], self.lock.fileno(), delays=(0,))
         self.assertEqual((code, marker.read_text()), (0, "4"))
 
+    def test_download_quality_belongs_to_the_whole_supervised_run(self):
+        before = {"enabled": True, "tier": "hi-res"}
+        aac = {"enabled": True, "tier": "aac"}
+        state, reads, changes = before, [], []
+        path = self.root / "download-quality.json"
+        def music(action, **args):
+            nonlocal state
+            self.assertEqual(action, "downloadQuality")
+            if "target" not in args:
+                reads.append(state)
+            elif state == args["expected"]:
+                state = args["target"]
+                changes.append(state)
+            else:
+                self.assertTrue(args.get("restore"))
+            return state
+
+        with p.download_quality(music, path, "system", "one"):
+            pass
+        self.assertFalse(reads)
+        for _ in range(4):
+            with self.assertRaises(p.ControllerRestart), p.download_quality(music, path, "aac", "one"):
+                self.assertEqual(state, aac)
+                raise p.ControllerRestart()
+        self.assertEqual((reads, changes), ([before], [aac]))
+        # A new owner also adopts an already-applied override saved by an older release.
+        p.atomic_json(path, {"previous": before, "target": aac})
+        with p.download_quality(music, path, "aac", "two"):
+            pass
+        self.assertEqual((reads, changes), ([before, aac], [aac]))
+        p.restore_download_quality(music, path)
+        self.assertEqual(changes, [aac, before])
+        self.assertFalse(path.exists())
+        state = aac
+        for _ in range(3):
+            with p.download_quality(music, path, "aac", "three"):
+                pass
+        p.restore_download_quality(music, path)
+        self.assertEqual((len(reads), len(changes)), (3, 2))
+
+    def test_failed_quality_write_is_reconciled_and_manual_change_survives_finish(self):
+        original = {"enabled": True, "tier": "hi-res"}
+        aac = {"enabled": True, "tier": "aac"}
+        external = {"enabled": True, "tier": "lossless"}
+        path = self.root / "quality.json"
+        for observed in (original, aac):
+            with self.subTest(observed=observed):
+                p.atomic_json(path, {"previous": original, "target": aac, "session": "s",
+                                     "requested": "aac", "applied": False})
+                writes = []
+                def music(action, **args):
+                    if "target" in args:
+                        writes.append(args["target"])
+                        return args["target"]
+                    return observed
+                with p.download_quality(music, path, "aac", "s"):
+                    pass
+                self.assertEqual(writes, [aac] if observed == original else [])
+                self.assertTrue(json.loads(path.read_bytes())["applied"])
+                p.restore_download_quality(lambda action, **args: external, path)
+                self.assertFalse(path.exists())
+
+    def test_foreground_owner_restores_settings_once_after_controller_retries(self):
+        child = """
+import json, os, sys
+from pathlib import Path
+sys.path.insert(0, os.environ["TEST_MCAT_SRC"])
+import playlist as p
+directory = Path.home() / "Library/Application Support/MusicCat"
+state_file = directory / "test-native.json"
+native = json.loads(state_file.read_bytes()) if state_file.exists() else {
+    "downloadQuality": {"enabled": True, "tier": "hi-res"}, "autoplay": True,
+    "captureVolume": {"level": 0, "muted": True}, "changes": [], "attempt": 0}
+def music(action, **args):
+    current = native[action]
+    if "target" in args and current == args["expected"] and current != args["target"]:
+        native["changes"].append(action)
+        native[action] = args["target"]
+    state_file.write_text(json.dumps(native))
+    return native[action]
+p.has_music_console = lambda: True
+if sys.argv[1] == "--restore-playback-settings":
+    p.restore_managed_settings(music, directory)
+    sys.exit(0)
+session = os.environ["MCAT_SETTINGS_SESSION"]
+with p.download_quality(music, directory / "download-quality.json", "aac", session), p.manage_autoplay(music, directory / "autoplay.json", True, session):
+    p.CaptureVolume(music, directory / "capture-volume.json").prepare(native["captureVolume"])
+    native["attempt"] += 1
+    state_file.write_text(json.dumps(native))
+    sys.exit(os.EX_TEMPFAIL if native["attempt"] < 3 else 130)
+"""
+        original = supervisor.supervise
+        def fast(command, fd, **kwargs):
+            return original(command, fd, delays=(0, 0, 0), **kwargs)
+        args = ["supervisor", child, "mcat", str(self.root), "device", "m", "test", "2", "aac", "fixture"]
+        with patch.dict(os.environ, HOME=str(self.root), TEST_MCAT_SRC=str(Path(p.__file__).parent)), \
+                patch.object(supervisor, "supervise", side_effect=fast), patch.object(sys, "argv", args):
+            self.assertEqual(supervisor.main(), 130)
+        directory = self.root / "Library/Application Support/MusicCat"
+        native = json.loads((directory / "test-native.json").read_bytes())
+        self.assertEqual(native["attempt"], 3)
+        self.assertEqual(native["changes"], ["downloadQuality", "autoplay", "captureVolume",
+                                             "captureVolume", "autoplay", "downloadQuality"])
+        self.assertEqual(native["downloadQuality"], {"enabled": True, "tier": "hi-res"})
+        self.assertTrue(native["autoplay"])
+        self.assertEqual(native["captureVolume"], {"level": 0, "muted": True})
+        self.assertEqual([f.name for f in directory.glob("*.json")], ["test-native.json"])
+
+    def test_artifact_cache_checks_file_and_manifest_revisions(self):
+        db = p.Library(self.root, "m", {"midi"})
+        path = self.root / "Cover.jpg"
+        path.write_bytes(b"\xff\xd8x\xff\xd9")
+        spec = {"size": 5, "sha256": p.sha256(path)}
+        with patch.object(p, "artifact_ok", wraps=p.artifact_ok) as check:
+            for _ in range(3):
+                self.assertTrue(db.artifact_matches(path, "cover", spec, {}, False))
+            self.assertEqual(check.call_count, 1)
+            self.assertTrue(db.artifact_matches(path, "cover", spec, {}, True))
+            self.assertEqual(check.call_count, 2)
+            self.assertFalse(db.artifact_matches(path, "cover", dict(spec, sha256="wrong"), {}, False))
+            self.assertTrue(db.artifact_matches(path, "cover", spec, {}, False))
+            st = path.stat()
+            replacement = self.root / "replacement"
+            replacement.write_bytes(b"\xff\xd8y\xff\xd9")
+            os.utime(replacement, ns=(st.st_atime_ns, st.st_mtime_ns))
+            os.replace(replacement, path)
+            self.assertFalse(db.artifact_matches(path, "cover", spec, {}, False))
+
     def test_removal_timeout_after_native_success_does_not_repeat_the_action(self):
         controller = self.controller(["a", "b"])
         def music(action, **args):

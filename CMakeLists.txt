@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(MusicCat VERSION 0.5.19
+project(MusicCat VERSION 0.5.20
     DESCRIPTION "macOS Apple Music recorder with optional MIDI and MusicXML transcription"
     LANGUAGES CXX OBJCXX
 )
@@ -21,6 +21,7 @@ configure_file(src/scripts.hpp.in generated/scripts.hpp @ONLY)
 
 add_library(musiccat_core STATIC
     src/musiccat.cpp
+    src/command.cpp
     src/snapshot_reader.cpp
     src/musiccat.hpp
     src/album.mm
@@ -37,6 +38,10 @@ set_target_properties(MusicCat PROPERTIES OUTPUT_NAME mcat)
 
 include(CTest)
 if(BUILD_TESTING)
+    add_executable(musiccat_command_tests tests/command_tests.cpp)
+    target_link_libraries(musiccat_command_tests PRIVATE musiccat_core)
+    add_test(NAME musiccat_command_tests COMMAND musiccat_command_tests)
+
     add_executable(musiccat_state_tests tests/state_machine_tests.cpp)
     target_link_libraries(musiccat_state_tests PRIVATE musiccat_core)
     target_compile_options(musiccat_state_tests PRIVATE -Wall -Wextra -Wpedantic)

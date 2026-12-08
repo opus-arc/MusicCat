@@ -288,6 +288,7 @@ class Library:
 
         self.local_errors = {}
         self.inventory = {}
+        self.verified_files = {}
         self.by_id, self.by_catalog = {}, {}
         self.next_scan = 0
 
@@ -457,11 +458,32 @@ class Library:
             files[role] = spec
             return True
 
-    def verify(self, track_id, rebuild=False):
+    def artifact_matches(self, path, role, spec, track, fresh):
+        def revision():
+            st = path.stat()
+            return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+        try:
+            before = revision()
+            tags = (track.get("name"), track.get("album"), track.get("duration")) if role in ("flac", "m4a") else ()
+            signature = (before, role, spec.get("size"), spec.get("sha256"), tags)
+            if not fresh and self.verified_files.get(path) == signature:
+                return True
+            if artifact_ok(path, role, spec, track) and revision() == before:
+                if path not in self.verified_files and len(self.verified_files) >= 1024:
+                    del self.verified_files[next(iter(self.verified_files))]
+                self.verified_files[path] = signature
+                return True
+        except OSError:
+            pass
+        self.verified_files.pop(path, None)
+        return False
+
+    def verify(self, track_id, rebuild=False, *, fresh=False):
         controller_status.send()
         if rebuild:
             self.local_errors.pop(track_id, None)
-            if self.verify(track_id):
+            if self.verify(track_id, fresh=fresh):
                 return True
         if not self.library.is_dir():
             return False
@@ -499,7 +521,7 @@ class Library:
                             path = album / relative
                             if relative.is_absolute() or ".." in relative.parts or path.resolve() != path.absolute():
                                 break
-                            if artifact_ok(path, role, spec, track["metadata"]):
+                            if self.artifact_matches(path, role, spec, track["metadata"], fresh):
                                 continue
                             if self.restore(album, path, role, spec, track["metadata"]):
                                 repaired = True
@@ -519,7 +541,7 @@ class Library:
                             destination = midi_dir / "Cover.jpg"
                             if destination.resolve() != destination.absolute():
                                 continue
-                            if not artifact_ok(destination, "cover", cover, track["metadata"]):
+                            if not self.artifact_matches(destination, "cover", cover, track["metadata"], fresh):
                                 if not self.restore(album, destination, "cover", cover, track["metadata"]):
                                     continue
                         if repaired or read_index(mirror) != doc:
@@ -812,8 +834,9 @@ class CaptureVolume:
         self.receipt = receipt
         self.last_audible = 75
 
-    def prepare(self):
-        previous = self.music("captureVolume")
+    def prepare(self, previous=None):
+        if previous is None:
+            previous = self.music("captureVolume")
         if previous["level"] > 0 and not previous["muted"]:
             self.last_audible = previous["level"]
             return
@@ -827,10 +850,9 @@ class CaptureVolume:
     def restore(self):
         if self.receipt.exists():
             change = json.loads(self.receipt.read_bytes())
-            current = self.music("captureVolume")
+            current = self.music("captureVolume", expected=change["target"], target=change["previous"])
             if current == change["target"]:
-                if self.music("captureVolume", expected=current, target=change["previous"]) != change["previous"]:
-                    raise MusicTimeout("Music capture volume restoration is pending")
+                raise MusicTimeout("Music capture volume restoration is pending")
             self.receipt.unlink()
 
 
@@ -915,7 +937,10 @@ def capture(binary, root, device, mode, music, active, t, prefetch, prepare_volu
         receipt = music("preparePlayback", **active, id=t["id"])
         watch_prompt = isinstance(receipt, dict) and receipt.get("watchSharePlay")
         if prepare_volume:
-            prepare_volume()
+            if isinstance(receipt, dict) and "volume" in receipt:
+                prepare_volume(receipt["volume"])
+            else:
+                prepare_volume()
         # Music can hold its play Apple event open until its own SharePlay dialog is answered.
         play_request = start_pool.submit(music, "play", **active, id=t["id"])
         next_prompt_check = time.monotonic() + 0.75
@@ -1425,7 +1450,7 @@ class Playlist:
 
     def audit_batch(self, ids):
         for ident in ids:
-            if ident not in self.j["failures"] and not self.library.verify(ident):
+            if ident not in self.j["failures"] and not self.library.verify(ident, fresh=True):
                 self.failed(ident, "recording changed before the final buffer check")
 
     def finish_retiring(self):
@@ -1503,7 +1528,7 @@ class Playlist:
                     controller_status.send()
                     time.sleep(3)
                 continue  # The download or the user's recordings may have changed while we waited.
-            if not self.library.verify(ident):
+            if not self.library.verify(ident, fresh=True):
                 self.failed(ident, "recording changed before download removal")
                 self.save()
                 return
@@ -1763,72 +1788,118 @@ class Playlist:
         self.finish_processing()
 
 
-@contextmanager
-def manage_autoplay(music, path, needed):
-    def restore():
+def restore_autoplay(music, path):
+    if path.exists():
         previous = json.loads(path.read_bytes())["previous"]
-        if music("autoplay", expected=False, target=previous) is not previous:
+        if previous and music("autoplay", expected=False, target=True) is not True:
             raise MusicTimeout("Music AutoPlay restoration is pending")
         path.unlink()
 
-    if path.exists():
-        restore()
+
+@contextmanager
+def manage_autoplay(music, path, needed, session=None):
+    saved = json.loads(path.read_bytes()) if path.exists() else {}
     if not needed:
-        yield
-        return
-    try:
-        previous = music("autoplay")
-    except (RuntimeError, subprocess.SubprocessError) as error:
-        print(f"Could not read Music AutoPlay: {error}", file=sys.stderr, flush=True)
-        previous = None
-    if previous is not True:
-        if previous is None:
+        restore_autoplay(music, path)
+    elif not (session and saved.get("session") == session and saved.get("applied")):
+        try:
+            current = music("autoplay")
+        except (RuntimeError, subprocess.SubprocessError) as error:
+            print(f"Could not read Music AutoPlay: {error}", file=sys.stderr, flush=True)
+            current = None
+        if current is None:
             print("Music AutoPlay control unavailable. Watching each track boundary.", flush=True)
-        yield
-        return
-    atomic_json(path, {"previous": previous})
+        elif current:
+            saved = {"previous": True, "session": session}
+            atomic_json(path, saved)
+            if music("autoplay", expected=True, target=False) is not False:
+                raise MusicTimeout("Music did not confirm disabling AutoPlay")
+            print("Music AutoPlay disabled for this playlist run.", flush=True)
+        if session and current is not None:
+            atomic_json(path, dict(saved, previous=saved.get("previous", current), session=session, applied=True))
     try:
-        if music("autoplay", expected=True, target=False) is not False:
-            raise MusicTimeout("Music did not confirm disabling AutoPlay")
-        print("Music AutoPlay disabled for this playlist run.", flush=True)
         yield
     finally:
-        restore()
+        if not session:
+            restore_autoplay(music, path)
+
+
+def restore_download_quality(music, path):
+    if not path.exists():
+        return
+    saved = json.loads(path.read_bytes())
+    previous, target = saved["previous"], saved["target"]
+    if previous != target:
+        # Music compares and verifies the values in the same settings window.
+        current = music("downloadQuality", expected=target, target=previous, restore=True)
+        if current == target or not isinstance(current, dict):
+            raise MusicTimeout("Music download quality restoration is pending")
+        if current != previous:
+            print("Music download quality was changed separately. Keeping the current setting.", flush=True)
+    path.unlink()
+
+
+def apply_download_quality(music, path, quality, session):
+    if quality == "system":
+        restore_download_quality(music, path)
+        return
+
+    saved = json.loads(path.read_bytes()) if path.exists() else None
+    previous = None
+    if saved:
+        requested = saved.get("requested", saved["target"]["tier"])
+        if requested != quality:
+            restore_download_quality(music, path)
+        elif session and saved.get("session") == session and saved.get("applied"):
+            return
+        else:
+            current = music("downloadQuality")
+            if current == saved["target"]:
+                saved.update(session=session, applied=True, requested=quality)
+                atomic_json(path, saved)
+                return
+            # A crashed write may not have taken effect. Use the actual setting
+            # as the baseline, including an independent change made by the user.
+            previous = current
+    if previous is None:
+        previous = music("downloadQuality")
+    target = {"enabled": True, "tier": quality} if quality != "aac" or previous["enabled"] else previous
+    if previous == target and not session:
+        path.unlink(missing_ok=True)
+        return
+    receipt = {"previous": previous, "target": target, "requested": quality, "session": session,
+               "applied": previous == target}
+    atomic_json(path, receipt)
+    if previous != target:
+        if music("downloadQuality", expected=previous, target=target) != target:
+            raise MusicTimeout("Music did not confirm the requested download quality")
+        if session:
+            atomic_json(path, dict(receipt, applied=True))
 
 
 @contextmanager
-def download_quality(music, path, quality):
-    def restore():
-        change = json.loads(path.read_bytes())
-        current = music("downloadQuality")
-        if current == change["target"]:
-            music("downloadQuality", expected=current, target=change["previous"])
-            if music("downloadQuality") != change["previous"]:
-                raise RuntimeError("Music did not restore the previous download quality")
-        elif current != change["previous"]:
-            print("Music download quality was changed separately. Keeping the current setting.", flush=True)
-        path.unlink()
-
-    if path.exists():
-        restore()  # Recover a previous override under the same per-user Music lock.
-    if quality == "system":
-        yield
-        return
-    previous = music("downloadQuality")
-    target = {"enabled": previous["enabled"] or quality != "aac", "tier": quality}
-    if not previous["enabled"] and quality == "aac":
-        target = previous  # With lossless disabled, Music already downloads AAC.
-    if previous == target:
-        yield
-        return
-    atomic_json(path, {"previous": previous, "target": target})
+def download_quality(music, path, quality, session=None):
+    apply_download_quality(music, path, quality, session)
     try:
-        music("downloadQuality", expected=previous, target=target)
-        if music("downloadQuality") != target:
-            raise RuntimeError("Music did not apply the requested download quality")
         yield
     finally:
-        restore()
+        if not session:
+            restore_download_quality(music, path)
+
+
+def restore_managed_settings(music, directory):
+    if not has_music_console():
+        raise MusicSessionUnavailable("playback settings restoration is pending until login")
+    errors = []
+    for restore in (CaptureVolume(music, directory / "capture-volume.json").restore,
+                    lambda: restore_autoplay(music, directory / "autoplay.json"),
+                    lambda: restore_download_quality(music, directory / "download-quality.json")):
+        try:
+            restore()
+        except (RuntimeError, OSError, subprocess.SubprocessError) as error:
+            errors.append(str(error))
+    if errors:
+        raise MusicTimeout("playback settings restoration pending: " + ", ".join(errors))
 
 
 def main(argv):
@@ -1860,18 +1931,21 @@ def main(argv):
 
     @contextmanager
     def playback_settings(needed):
+        session = os.environ.get("MCAT_SETTINGS_SESSION")
         if needed:
             try:
                 if music("dismissVolumeNotice"):
                     print("Dismissed Music's minimum-volume startup notice.", flush=True)
             except (RuntimeError, subprocess.SubprocessError) as error:
                 print(f"Could not check Music's startup notice: {error}", file=sys.stderr, flush=True)
-        with download_quality(music, lockdir / "download-quality.json", quality if needed else "system"), \
-                manage_autoplay(music, lockdir / "autoplay.json", needed):
+        with download_quality(music, lockdir / "download-quality.json", quality if needed else "system",
+                              session), \
+                manage_autoplay(music, lockdir / "autoplay.json", needed, session):
             try:
                 yield
             finally:
-                volume.restore()
+                if not session:
+                    volume.restore()
 
     try:
         controller.run(playback_settings)
@@ -1896,7 +1970,10 @@ if __name__ == "__main__":
 
     signal.signal(signal.SIGTERM, interrupted)
     try:
-        main(sys.argv[1:])
+        if len(sys.argv) == 3 and sys.argv[1] == "--restore-playback-settings":
+            restore_managed_settings(Music(sys.argv[2]), Path.home() / "Library/Application Support/MusicCat")
+        else:
+            main(sys.argv[1:])
     except KeyboardInterrupt:
         print("Playlist interrupted. Run the same command to resume.", file=sys.stderr)
         sys.exit(130)

@@ -10,6 +10,7 @@ function run(argv) {
         throw error;
     }
     const library = music.libraryPlaylists[0];
+    const captureVolume = () => ({level: music.soundVolume(), muted: music.mute()});
     function byID(collection, id, repeated) {
         if (!/^[0-9a-f]{16}$/i.test(id)) throw Error("invalid Music persistent ID");
         const items = collection.whose({persistentID: id})();
@@ -236,6 +237,7 @@ function run(argv) {
         function same(a, b) { return a.enabled === b.enabled && a.tier === b.tier; }
         function busy(reason) { throw Error("MCAT_SETTINGS_BUSY: " + reason); }
         function focus() {
+            if (app.frontmost()) return;
             music.activate();
             for (let i=0; i<20 && !app.frontmost(); ++i) delay(0.1);
             if (!app.frontmost()) busy("Music did not come to the foreground");
@@ -267,7 +269,10 @@ function run(argv) {
             delay(0.25);
             let c = controls(), current = value(c);
             if (!args.target || same(current, args.target)) return current;
-            if (!args.expected || !same(current, args.expected)) throw Error("Music download preference changed");
+            if (!args.expected || !same(current, args.expected)) {
+                if (args.restore && args.expected) return current;
+                throw Error("Music download preference changed");
+            }
             const target = args.target;
             if (!["aac","lossless","hi-res"].includes(target.tier) || typeof target.enabled !== "boolean")
                 throw Error("invalid Music download quality");
@@ -467,8 +472,7 @@ function run(argv) {
             break;
         }
         case "captureVolume": {
-            const read = () => ({level: music.soundVolume(), muted: music.mute()});
-            const previous = read(), t = args.target, e = args.expected;
+            const previous = captureVolume(), t = args.target, e = args.expected;
             if (t && e && e.level === previous.level && e.muted === previous.muted) {
                 if (!Number.isInteger(t.level) || t.level < 0 || t.level > 100 || typeof t.muted !== "boolean")
                     throw Error("invalid Music capture volume");
@@ -476,7 +480,7 @@ function run(argv) {
                 if (previous.level !== t.level) music.soundVolume = t.level;
                 if (music.mute() !== t.muted) music.mute = t.muted;
             }
-            result = t ? read() : previous; break;
+            result = t ? captureVolume() : previous; break;
         }
         case "downloadQuality": result = downloadQuality(); break;
         case "autoplay": result = autoplay(); break;
@@ -519,7 +523,7 @@ function run(argv) {
             let before = null;
             try { before = musicSharePlayPrompts(); } catch (_) { /* Accessibility is optional for playback. */ }
             if (before && before.length) throw Error("A Music SharePlay prompt was already open before playback");
-            result = {watchSharePlay: before !== null}; break;
+            result = {watchSharePlay: before !== null, volume: captureVolume()}; break;
         }
         case "play": {
             if (music.playerState() === "playing") throw Error("Music is already playing");
