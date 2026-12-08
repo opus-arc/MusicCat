@@ -1020,6 +1020,10 @@ class DownloadRejected(RuntimeError):
     """Music identified a failed request and confirmed that the track is remote."""
 
 
+class NativeDownloadStalled(RuntimeError):
+    """A submitted transfer stayed remote through its entire observation window."""
+
+
 def download_error_detail(reason):
     prefix = "Music download failed: "
     if not reason.startswith(prefix):
@@ -1144,6 +1148,7 @@ class DownloadWindow:
         last_error = ""
         delay = DOWNLOAD_POLL
         idle_polls = 0
+        stayed_remote = request and not already_local
         while (remaining := deadline - time.monotonic()) > 0:
             if self.cancel.wait(min(delay, remaining)):
                 raise RuntimeError("prefetch interrupted")
@@ -1159,7 +1164,9 @@ class DownloadWindow:
             except (RuntimeError, subprocess.SubprocessError) as error:
                 last_error = str(error)
                 current = None
+                stayed_remote = False
             else:
+                stayed_remote = stayed_remote and not track["path"] and track["kind"] in ("sharedTrack", "URLTrack", "urlTrack")
                 current = download_signature(track)
                 if current and current == signature:
                     return track, current, already_local
@@ -1171,7 +1178,26 @@ class DownloadWindow:
                 idle_polls += 1
                 if idle_polls >= 3:
                     delay = min(2 * delay, 16 * DOWNLOAD_POLL)
+        if stayed_remote:
+            raise NativeDownloadStalled("download did not finish")
         raise RuntimeError("download did not finish" + (": " + last_error if last_error else ""))
+
+    def reconcile_stall(self, ident, error):
+        claim = self.owned.get(ident)
+        if claim is None or claim.get("path"):
+            return error
+        previous = claim.get("timedOutRemote", False)
+        claim["timedOutRemote"] = True
+        if previous and not music_session_locked():
+            try:
+                receipt = self.music("cancelStalledDownload", id=ident)
+                if receipt == {"cancelled": ident}:
+                    track = self.status(ident)
+                    if not track["path"] and track["kind"] in ("sharedTrack", "URLTrack", "urlTrack"):
+                        return DownloadRejected("Cancelled stalled Music transfer; retry at end")
+            except (RuntimeError, subprocess.SubprocessError):
+                pass  # An uncertain native outcome retains the reservation.
+        return error
 
     def pump(self):
         controller_status.send()
@@ -1204,6 +1230,8 @@ class DownloadWindow:
                     self.controller.remember_download(ident, track, signature)
                     self.ready[ident] = track
             except (RuntimeError, subprocess.SubprocessError) as error:
+                if isinstance(error, NativeDownloadStalled):
+                    error = self.reconcile_stall(ident, error)
                 if isinstance(error, DownloadRejected) and ident in self.owned and not self.owned[ident].get("path"):
                     del self.owned[ident]
                 self.controller.record_failure(ident, error, stage="download")

@@ -202,6 +202,77 @@ function run(argv) {
         if (app.frontmost() && buttons[0].enabled()) buttons[0].click();
         return {id: failed[0], reason: texts.join(" ")};
     }
+    function cancelStalledDownload() {
+        if (!args.source || music.playerState() !== "stopped") return null;
+        const list = byID(music.playlists, args.source), track = byID(list.tracks, args.id, true);
+        function remote() {
+            const t = trackStatus(args.id);
+            return t.id === args.id && !t.path && ["sharedTrack", "URLTrack", "urlTrack"].includes(t.kind);
+        }
+        if (!remote()) return null;
+        const title = track.name(), album = track.album(), artist = track.artist();
+        if (!title || !album || !artist) return null;
+        const label = [title, album, artist].join("/").normalize("NFC"), ids = new Set();
+        for (const scope of [list, library]) {
+            for (const item of scope.tracks.whose({name: title})()) {
+                if (item.album() === album && item.artist() === artist) ids.add(item.persistentID());
+            }
+        }
+        if (ids.size !== 1 || !ids.has(args.id)) return null;
+        const app = Application("System Events").applicationProcesses.byName("Music");
+        const names = ["Activity", "活动", "活動", "アクティビティ"];
+        const activity = () => app.windows().find(w => names.includes(w.name()));
+        if (dialogs(app).length || activity()) return null;
+        const bar = app.menuBars[0].menuBarItems().find(b => ["Window", "窗口", "視窗", "ウインドウ"].includes(b.name()));
+        if (!bar) return null;
+        const items = bar.menus[0].menuItems().filter(i => names.includes(i.name()) && i.enabled());
+        if (items.length !== 1) return null;
+        function matchingRows(win) {
+            const contents = win.entireContents();
+            if (!contents.some(e => e.role() === "AXTable")) return null;
+            return contents.filter(e => e.role() === "AXRow").map(row => row.entireContents())
+                .filter(cells => cells.some(c => c.role() === "AXStaticText" && String(c.value()).normalize("NFC") === label));
+        }
+        const cancel = c => c.role() === "AXButton" && ["Cancel", "取消", "キャンセル"].includes(c.description());
+        items[0].click();
+        try {
+            for (let i = 0; i < 10 && !activity(); ++i) delay(0.15);
+            const win = activity();
+            if (!win) return null;
+            const rows = matchingRows(win);
+            if (!rows || rows.length !== 1) return null;
+            const cells = rows[0], buttons = cells.filter(cancel);
+            const busy = cells.some(c => c.role() === "AXProgressIndicator" || (c.role() === "AXStaticText" &&
+                c.value() && String(c.value()).normalize("NFC") !== label));
+            if (busy || buttons.length !== 1 || !buttons[0].enabled() || !remote() ||
+                music.playerState() !== "stopped" || dialogs(app).length) return null;
+            buttons[0].click();
+            let clear = 0;
+            for (let poll = 0; poll < 12; ++poll) {
+                delay(0.25);
+                try {
+                    const current = activity();
+                    if (!current || dialogs(app).length) return null;
+                    const after = matchingRows(current);
+                    if (!after) { clear = 0; continue; }
+                    const stopped = after.length === 1 && !after[0].some(cancel) && after[0].some(c =>
+                        c.role() === "AXButton" && ["Resume", "继续", "繼續", "再開"].includes(c.description()));
+                    clear = !after.length || stopped ? clear + 1 : 0;
+                    if (clear >= 2 && remote()) return {cancelled: args.id};
+                } catch (e) {
+                    if (![-1719, -1728].includes(e.errorNumber)) throw e;
+                    clear = 0; // A disappearing Accessibility element is not a cancellation receipt.
+                }
+            }
+            return null;
+        } finally {
+            const win = activity();
+            if (win) {
+                const close = win.buttons().filter(b => b.subrole() === "AXCloseButton");
+                if (close.length === 1) close[0].click();
+            }
+        }
+    }
     function downloadQuality() {
         const se = Application("System Events"), app = se.applicationProcesses.byName("Music");
         const playback = ["Playback", "播放", "再生"];
@@ -541,6 +612,7 @@ function run(argv) {
             result = {watchErrors: watchErrors}; break;
         }
         case "downloadFailure": result = downloadFailure(); break;
+        case "cancelStalledDownload": result = cancelStalledDownload(); break;
         case "preparePlayback": {
             if (music.playerState() === "playing") throw Error("Music is already playing");
             batchItem(args.id);

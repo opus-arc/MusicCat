@@ -200,6 +200,12 @@ transfer has finished and records it to free its slot. When all slots are occupi
 are retried before starting more downloads. After three unsuccessful attempts
 in a run, remaining IDs stay in the journal and mcat exits with an error.
 
+After two full five-minute waits for a managed track that stayed remote, mcat
+can cancel its stalled transfer while Music is stopped. It matches the title,
+album, artist and track ID, checks the Activity row for progress, and confirms
+cancellation and remote status before freeing the slot. The track goes to the
+end of the queue. An ambiguous result keeps the download reservation.
+
 ## Transkun input in 0.5.9
 
 `mcat -p "Opus L0"`, `mcat -m` and the MIDI stage of `mcat -r` use

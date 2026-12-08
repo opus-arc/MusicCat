@@ -82,6 +82,49 @@ function run(argv) {
     checkCleanupNotice(playbackNotice, ["OK"], 1, false, true, []);
     checkCleanupNotice(playbackNotice, ["OK"], 1, true, false, []);
 
+    function checkStalled(options, expectedClick, expectedRelease) {
+        const name = "Minuet", album = "Piano Works", artist = "Pianist", label = [name, album, artist].join("/");
+        let open = Boolean(options.open), clicked = 0, uncertain = 0, wrong = 0;
+        const track = {name: () => name, artist: () => artist, album: () => album, persistentID: () => id,
+            properties: () => ({persistentID: id, name, album, class: options.local && clicked ? "fileTrack" : "sharedTrack"}),
+            location: () => { if (options.local && clicked) return "/download.m4p"; throw Error("remote"); }};
+        const list = {tracks: {whose: () => () => [track]}};
+        const library = {tracks: {whose: () => () => options.ambiguous ? [{...track, persistentID: () => pid}] : []}};
+        const music = {libraryPlaylists: [library], playerState: () => options.playing ? "playing" : "stopped",
+            playlists: {whose: () => () => [list]}};
+        const text = v => ({role: () => "AXStaticText", value: () => v});
+        function row(owned) {
+            return {role: () => "AXRow", entireContents: () => [
+                text(owned && !options.other ? label : "Different/Release/Artist"),
+                text(owned && options.progress ? "23%" : ""),
+                {role: () => "AXButton", enabled: () => true,
+                 description: () => owned && clicked && !options.unchanged ? "继续" : "取消",
+                 click: () => { if (owned) ++clicked; else ++wrong; }}]};
+        }
+        const win = {name: () => "活动", subrole: () => "AXStandardWindow", sheets: () => [],
+            entireContents: () => {
+                if (clicked && options.stale && !uncertain++) { const e = Error("stale"); e.errorNumber = -1728; throw e; }
+                if (clicked && options.missingTable) return [];
+                return [{role: () => "AXTable"}, row(false), row(true)];
+            }, buttons: () => [{subrole: () => "AXCloseButton", click: () => { open = false; }}]};
+        const app = {windows: () => open ? [win] : [], menuBars: [{menuBarItems: () => [{name: () => "窗口",
+            menus: [{menuItems: () => [{name: () => "活动", enabled: () => true, click: () => { open = true; }}]}]}]}]};
+        const invoke = bridge(n => n === "Music" ? music : {applicationProcesses: {byName: () => app}}, () => {}, {});
+        const result = JSON.parse(invoke(["cancelStalledDownload", JSON.stringify({source: pid, id})]));
+        if (clicked !== expectedClick || wrong || Boolean(result && result.cancelled === id) !== expectedRelease ||
+            open !== Boolean(options.open)) throw Error("stalled download " + JSON.stringify([options, clicked, result]));
+    }
+    checkStalled({}, 1, true);
+    checkStalled({stale: true}, 1, true);
+    checkStalled({progress: true}, 0, false);
+    checkStalled({other: true}, 0, false);
+    checkStalled({ambiguous: true}, 0, false);
+    checkStalled({playing: true}, 0, false);
+    checkStalled({open: true}, 0, false);
+    checkStalled({unchanged: true}, 1, false);
+    checkStalled({local: true}, 1, false);
+    checkStalled({missingTable: true}, 1, false);
+
     function checkQualityFocus(existing, request = {}) {
         let front = false, open = existing, activations = 0, closes = 0, shortcuts = 0;
         const group = {

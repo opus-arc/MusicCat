@@ -37,6 +37,8 @@ class FakeMusic:
             return key[:16]
         if action == "members":
             return self.buffers.get(key, [])
+        if action == "cancelStalledDownload":
+            return None
         if action == "fill":
             self.buffers[key] = args["ids"]
             return args["ids"]
@@ -466,6 +468,49 @@ class PlaylistTests(unittest.TestCase):
         self.assertLessEqual(self.music.max_owned, 2)
         self.assertFalse(c.j["owned"])
         self.assertFalse(c.j["failures"])
+
+    def test_stalled_remote_transfer_releases_one_slot_after_native_confirmation(self):
+        ids = ["stalled", "next", "last"]
+        c = self.controller(ids, 1)
+        requests, cancellations = [], []
+        def music(action, **args):
+            if action == "download":
+                ident = args["ids"][0]
+                requests.append(ident)
+                if ident == "stalled" and not cancellations:
+                    return {"watchErrors": False}
+            if action == "cancelStalledDownload":
+                self.assertEqual(args["id"], "stalled")
+                self.assertEqual(requests, ["stalled", "stalled"])
+                cancellations.append(args["id"])
+                return {"cancelled": args["id"]}
+            return self.music(action, **args)
+        c.music = music
+        with patch.object(p, "DOWNLOAD_TIMEOUT", 0.025):
+            c.run()
+        self.assertEqual(requests, ["stalled", "stalled", "next", "last", "stalled"])
+        self.assertEqual(self.ledger.calls, ["next", "last", "stalled"])
+        self.assertEqual(cancellations, ["stalled"])
+        self.assertFalse(c.j["owned"])
+        self.assertFalse(c.j["failures"])
+
+    def test_uncertain_cancellation_preserves_claim_across_restart(self):
+        c = self.controller(["a"], 1)
+        c.j["owned"]["a"] = {"path": None}
+        err = p.NativeDownloadStalled("download did not finish")
+        self.assertIs(p.DownloadWindow(c, None).reconcile_stall("a", err), err)
+        c.save()
+        resumed = self.controller(["a"], 1)
+        self.assertTrue(resumed.j["owned"]["a"]["timedOutRemote"])
+        def late(action, **args):
+            if action == "cancelStalledDownload":
+                self.music("download", ids=["a"])
+                return {"cancelled": "a"}
+            return self.music(action, **args)
+        resumed.music = late
+        self.assertIs(p.DownloadWindow(resumed, None).reconcile_stall("a", err), err)
+        self.assertIn("a", resumed.j["owned"])
+        self.assertFalse(self.music.removed)
 
     def test_confirmed_remote_download_failure_retries_after_other_tracks(self):
         native = self.music
