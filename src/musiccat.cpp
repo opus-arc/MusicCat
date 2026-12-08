@@ -1712,8 +1712,8 @@ void print_help() {
     Recording:
       -r, --record              Monitor Apple Music and record clean tracks
       -m, --midi-only           Keep Transkun MIDI and its folder cover for each complete track
-      -p, --playlist <name>     Record a playlist in order (MIDI, 2 tracks and AAC when used alone)
-          --buffer-size <n>     Maximum tracks in the download buffer (3 with explicit -m or -r)
+      -p, --playlist <name>     Record a playlist in order (MIDI and AAC when used alone)
+          --buffer-size <n>     Maximum tracks in the rolling download buffer (default: 10)
           --download-quality <q>  system, aac, lossless or hi-res (system with explicit -m or -r)
           --midi-input <mode>   auto, stereo or center (default: auto)
           --midi-eq <file>      Apply a measured Hz/dB curve to the Transkun input
@@ -1762,8 +1762,8 @@ void print_help_zh() {
     录制:
       -r, --record              监听 Apple Music 并录制完整、连续的曲目
       -m, --midi-only           逐曲用 Transkun 转录，只保存 MIDI 和 MIDI 文件夹封面
-      -p, --playlist <歌单名>   按歌单顺序录制。单独使用时生成 MIDI，缓冲 2 首，使用 AAC
-          --buffer-size <数量>  下载缓冲的曲数上限，显式使用 -m 或 -r 时默认 3 首
+      -p, --playlist <歌单名>   按歌单顺序录制。单独使用时生成 MIDI，使用 AAC
+          --buffer-size <数量>  滚动下载缓冲的曲数上限，默认 10 首
           --download-quality <档位>  system、aac、lossless 或 hi-res，显式使用 -m 或 -r 时默认 system
           --midi-input <模式>   auto、stereo 或 center，默认 auto
           --midi-eq <文件>      将测得的 Hz/dB 均衡曲线用于 Transkun 输入
@@ -1805,8 +1805,8 @@ void print_help_ja() {
 
     -r, --record              Apple Music を監視して完全な曲を録音
     -m, --midi-only           曲ごとに Transkun で MIDI に変換し、MIDI とフォルダのカバー画像を保存
-    -p, --playlist <名前>     プレイリストを順番に録音。単独指定では MIDI、最大 2 曲、AAC
-        --buffer-size <曲数>  ダウンロード保持曲数の上限（-m または -r を明示した場合は 3）
+    -p, --playlist <名前>     プレイリストを順番に録音。単独指定では MIDI、AAC
+        --buffer-size <曲数>  ダウンロード保持曲数の上限（既定は 10 曲）
         --download-quality <品質>  system、aac、lossless、hi-res（-m または -r を明示した場合は system）
         --midi-input <モード>  auto、stereo、center（既定は auto）
         --midi-eq <ファイル>   測定した Hz/dB の EQ カーブを Transkun 入力に適用

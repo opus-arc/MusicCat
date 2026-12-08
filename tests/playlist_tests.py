@@ -370,6 +370,54 @@ class PlaylistTests(unittest.TestCase):
             if controller.downloads.job:
                 p.wait([controller.downloads.job[2]], timeout=0.01)
 
+    def test_ten_slot_buffer_fills_during_first_capture_with_one_held_download(self):
+        ids = [f"track-{i}" for i in range(12)] + ["held"]
+        c = self.controller(ids, 10)
+        self.music("download", ids=["held"])
+        c.j["owned"]["held"] = {"path": str(self.music.paths["held"])}
+        stages = c.pipeline = StagedTakes(self.ledger)
+        status_ids, recordings = [], []
+
+        def music(action, **args):
+            if action == "status":
+                status_ids.append(args["id"])
+            return self.music(action, **args)
+
+        def record(active, track):
+            ident = track["id"]
+            recordings.append((ident, stages.worker))
+            if ident == ids[0]:
+                self.assertEqual(set(status_ids), {ident})
+                self.assertEqual(set(self.music.paths), {ident, "held"})
+                self.fill_window(c, ids[:9])
+                self.assertEqual(set(self.music.paths), {*ids[:9], "held"})
+            stages.files.add(ident)
+
+        c.music, c.record = music, record
+        c.run()
+        self.assertEqual([i for i, worker in recordings], ids)
+        self.assertEqual(recordings[1][1], ids[0])
+        self.assertEqual(self.music.max_owned, 10)
+        self.assertEqual(self.music.removed, ids)
+        self.assertFalse(c.j["owned"] or self.music.created)
+
+    def test_invalid_duration_in_lookahead_defers_only_that_track(self):
+        c = self.controller(["a", "bad", "b"], 10)
+
+        def music(action, **args):
+            result = self.music(action, **args)
+            if action == "status" and args["id"] == "bad":
+                result["seconds"] = 0
+            return result
+
+        c.music = music
+        with self.assertRaises(p.PlaylistIncomplete):
+            c.run()
+        self.assertEqual(self.ledger.calls, ["a", "b"])
+        self.assertEqual(self.music.removed, ["a", "b"])
+        self.assertEqual(c.j["pending"], ["bad"])
+        self.assertIn("no duration", c.j["failures"]["bad"]["reason"])
+
     def test_interrupt_after_native_removal_resumes_the_same_prefetched_batch(self):
         ids = ["a", "b", "c", "d"]
         c = self.controller(ids, 3)

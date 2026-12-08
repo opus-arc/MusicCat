@@ -176,7 +176,6 @@ int cli_entry(int argc, char* argv[]) {
         }
         if (options.playlist && options.action == Action::none) {
             options.action = Action::midi_only;
-            if (!options.batch_size) options.batch_size = 2;
             if (!options.quality) options.quality = "aac";
         }
         const bool recording = options.action == Action::record || options.action == Action::midi_only;
@@ -222,7 +221,7 @@ int cli_entry(int argc, char* argv[]) {
             config.mode = musiccat::RecordingMode::midi_only;
             [[fallthrough]];
         case Action::record:
-            if (options.playlist) musiccat::run_playlist(config, logger, *options.playlist, options.batch_size.value_or(3), options.quality.value_or("system"));
+            if (options.playlist) musiccat::run_playlist(config, logger, *options.playlist, options.batch_size.value_or(10), options.quality.value_or("system"));
             else musiccat::run_service(config, logger, false);
             break;
         case Action::record_once:

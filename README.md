@@ -17,8 +17,8 @@ paused and pass the exact name of the playlist in your library.
 
     mcat -p "Piano practice"
 
-MusicCat downloads and starts playback itself. This shortcut uses a two-track
-buffer and AAC for new downloads. For a full archive, add `-r`.
+MusicCat downloads and starts playback itself. This shortcut uses AAC for new
+downloads. For a full archive, add `-r`.
 
     mcat -r -p "Piano practice"
 
@@ -31,12 +31,12 @@ outside a call when matching archive levels matters.
 
 `--playlist` is the long spelling of `-p`. Explicit `-m` and `-r` also accept
 the name as a positional argument, for example `mcat -m "Piano practice"`.
-With either explicit mode the defaults are three tracks and Music’s current
-download quality. Both buffer size and quality can be overridden in any mode.
+Both explicit modes use Music’s current download quality. All playlist modes
+default to a ten-track buffer. Both buffer size and quality can be overridden.
 With no playlist, `-m` and `-r` listen to playback as usual.
 
 `--buffer-size N` caps the number of tracks held for the run, including the
-current track and pending downloads. The older spelling
+current track, pending downloads and managed downloads awaiting verified output. The older spelling
 `--batch-size` is accepted. The first track starts once its local asset is
 complete. While it plays and transcribes, mcat asks Music to download later
 tracks in order, one transfer at a time. A size of 1 disables lookahead.

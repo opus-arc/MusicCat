@@ -1123,6 +1123,9 @@ class DownloadWindow:
         track = self.music("status", id=ident)
         if track["id"] != ident:
             raise RuntimeError("Music returned a different track while checking the download")
+        seconds = track.get("seconds")
+        if not isinstance(seconds, (int, float)) or not 0 < seconds < float("inf"):
+            raise RuntimeError("track has no duration")
         return track
 
     def fetch(self, ident, track, request, resumed, allow_blank):
@@ -1252,6 +1255,7 @@ class DownloadWindow:
     def take(self, ident):
         if ident not in self.plan:
             self.plan.insert(0, ident)
+        started = time.monotonic()
         while ident not in self.ready:
             self.pump()
             if self.job:
@@ -1264,6 +1268,9 @@ class DownloadWindow:
         result = self.ready[ident]
         if isinstance(result, Exception):
             raise result
+        waited = time.monotonic() - started
+        if waited >= 3:
+            print(f"Waited {waited:.1f} s for a verified local download: {ident}", flush=True)
         return result
 
     def retire(self, ident):
@@ -1624,25 +1631,10 @@ class Playlist:
             time.sleep(0.5)
         raise MusicTimeout(f"Music has not confirmed removal of {ident}; cleanup remains pending")
 
-    def run_batch(self, ids, ahead, active=None):
-        info, batch_ids = {}, []
-        for ident in ids:
-            controller_status.send()
-            try:
-                t = self.music("status", id=ident, **(active or {}))
-                if t["id"] != ident:
-                    raise ValueError("Music returned another track")
-                if not isinstance(t["seconds"], (int, float)) or t["seconds"] <= 0:
-                    raise ValueError("track has no duration")
-                info[ident] = t
-                batch_ids.append(ident)
-            except (RuntimeError, ValueError, subprocess.SubprocessError) as e:
-                self.failed(ident, e)
-        if not batch_ids:
-            if active:
-                self.dispose_list()
-            return
-        print("Buffer: " + " / ".join(info[i]["title"] for i in batch_ids), flush=True)
+    def run_batch(self, batch_ids, ahead, active=None):
+        # The download worker checks each track as its slot opens. The first recording
+        # can start without asking Music for every later track's status.
+        print(f"Buffer: {len(batch_ids)} tracks, download limit {self.batch}", flush=True)
         if active is None:
             # The buffer belongs to this journal. Play exact tracks from the user's existing playlist.
             active = {"token": uuid.uuid4().hex, "pid": self.j["source"], "order": batch_ids, "sourceOnly": True}
@@ -1666,10 +1658,7 @@ class Playlist:
                 self.failed(ident, self.library.local_errors[ident])
                 window.retire(ident)
                 continue
-            if valid and not unresolved(ident):
-                # An interruption may have happened after publication and before removal.
-                self.remember_download(ident, info[ident], download_signature(info[ident]))
-            else:
+            if not valid or unresolved(ident):
                 try:
                     track = window.take(ident)
                     if track is None and self.processing:
