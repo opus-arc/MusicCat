@@ -323,7 +323,8 @@ the library are preserved. Press Ctrl-C to finish queued transcriptions and exit
 - Automation permission for the terminal or host that launches mcat
 - Apple Music song transitions disabled: AutoMix and Crossfade combine adjacent
   tracks and cannot produce isolated, complete per-track recordings
-- Optional: fileicon for Finder icons. MusicCat also supports the native macOS icon API.
+- MusicCat sets Finder folder covers through the native macOS icon API. The optional
+  `fileicon` tool provides a fallback if the native write fails.
 - Transkun CLI on `PATH` is required for `-m` and optional for `-r`.
   Unset `MUSICCAT_DISABLE_TRANSKUN` if it was set to `1` before using `-m`.
 - Optional: `midiscribe`, a separately installed MIDI2ScoreTransformer checkout,

@@ -10,6 +10,7 @@
 #include <set>
 #include <string>
 #include <sys/stat.h>
+#include <sys/xattr.h>
 #include <unistd.h>
 
 namespace {
@@ -97,10 +98,22 @@ void test_midi_only(const std::filesystem::path& root, const std::filesystem::pa
     processor.enqueue(make_job("failed-model", "Failed conversion"));
     processor.enqueue(make_job("truncated", "Incomplete MIDI"));
     processor.enqueue(make_job("first", "New album"));
-    processor.enqueue(make_job("repeat", "New album"));
     processor.finish();
 
     const auto album = library / "New album";
+    const auto midi_folder = album / "midi";
+    const auto icon_revision = [](const std::filesystem::path& folder) {
+        std::array<char, 64> stamp{};
+        require(getxattr(folder.c_str(), "org.musiccat.cover-icon-v1", stamp.data(), stamp.size(), 0,
+                         XATTR_NOFOLLOW) == static_cast<ssize_t>(stamp.size()), "read verified icon revision");
+        return stamp;
+    };
+    const auto first_album_icon = icon_revision(album), first_midi_icon = icon_revision(midi_folder);
+    musiccat::Processor repeat(config, logger);
+    repeat.enqueue(make_job("repeat", "New album"));
+    repeat.finish();
+    require(icon_revision(album) == first_album_icon && icon_revision(midi_folder) == first_midi_icon,
+            "reuse both Finder covers on subsequent takes");
     std::set<std::filesystem::path> outputs;
     for (const auto& entry : std::filesystem::recursive_directory_iterator(album)) {
         outputs.insert(entry.path().lexically_relative(album));
@@ -113,16 +126,6 @@ void test_midi_only(const std::filesystem::path& root, const std::filesystem::pa
             "record the actual Transkun input in the MIDI take");
     require(command_output("ffprobe -v error -show_entries stream=codec_name -of csv=p=0 " +
                            quote(cover)) == "mjpeg\n", "save actual JPEG artwork in the MIDI folder");
-    const auto icon_calls = [&](const std::filesystem::path& destination) {
-        std::ifstream calls(fake_bin / "fileicon.calls");
-        size_t count = 0;
-        std::string action, folder, image;
-        while (std::getline(calls, action) && std::getline(calls, folder) && std::getline(calls, image))
-            if (action == "set" && folder == destination && image == cover) ++count;
-        return count;
-    };
-    require(icon_calls(album) == 1 && icon_calls(cover.parent_path()) == 1,
-            "the album and MIDI folders each get the correct Finder cover once across repeated takes");
     const auto input = read_file(fake_bin / "transkun.input");
     require(input.find("codec_name=pcm_s16le") != std::string::npos &&
             input.find("sample_rate=44100") != std::string::npos &&
@@ -157,27 +160,37 @@ void test_midi_only(const std::filesystem::path& root, const std::filesystem::pa
     musiccat::Processor repair_icon(config, logger);
     repair_icon.enqueue(make_job("repair-folder-icon", "New album"));
     repair_icon.finish();
-    require(icon_calls(album) == 2 && icon_calls(cover.parent_path()) == 1 && std::filesystem::exists(album / "Icon\r"),
+    const auto repaired_album_icon = icon_revision(album);
+    require(repaired_album_icon != first_album_icon && icon_revision(midi_folder) == first_midi_icon &&
+            std::filesystem::exists(album / "Icon\r"),
             "restore the missing album icon while reusing the MIDI folder icon");
     require(std::filesystem::remove(cover.parent_path() / "Icon\r"), "remove the MIDI folder icon");
     std::filesystem::last_write_time(cover, std::filesystem::file_time_type::clock::now());
     musiccat::Processor refresh_icon(config, logger);
     refresh_icon.enqueue(make_job("refresh-folder-icon", "New album"));
     refresh_icon.finish();
-    require(icon_calls(album) == 3 && icon_calls(cover.parent_path()) == 2,
+    require(icon_revision(album) != repaired_album_icon && icon_revision(midi_folder) != first_midi_icon,
             "refresh both Finder folders when the source cover changes");
 
-    setenv("MCAT_TEST_FILEICON_FAILS", "1", 1);
     musiccat::Processor native_icons(config, logger);
     native_icons.enqueue(make_job("native-folder-icon", "Native Finder Artwork"));
     native_icons.finish();
-    unsetenv("MCAT_TEST_FILEICON_FAILS");
     const auto native_album = library / "Native Finder Artwork";
     for (const auto& folder : {native_album, native_album / "midi"}) {
         const auto resource = read_file(folder / "Icon\r" / "..namedfork" / "rsrc");
         require(resource.find("icns") != std::string::npos,
-                "macOS creates an ICNS resource for each Finder folder when fileicon fails");
+                "macOS creates an ICNS resource for each Finder folder");
     }
+    require(!std::filesystem::exists(fake_bin / "fileicon.calls"),
+            "valid artwork needs no external script");
+    const auto fallback_album = library / "Fallback Artwork";
+    std::filesystem::create_directories(fallback_album / "midi");
+    std::ofstream(fallback_album / "midi" / "Cover.jpg") << "unreadable native image";
+    musiccat::Processor fallback(config, logger);
+    fallback.enqueue(make_job("fallback-icon", "Fallback Artwork"));
+    fallback.finish();
+    require(read_file(fake_bin / "fileicon.calls").find(fallback_album.string()) != std::string::npos &&
+            std::filesystem::exists(fallback_album / "Icon\r"), "try fileicon after native decoding fails");
 
     auto first_release = make_job("first-release", "Schubert - Piano Works");
     first_release.metadata.id = "first-release";
@@ -428,7 +441,6 @@ int main() {
         std::ofstream script(fake_fileicon);
         script << "#!/bin/sh\n"
                   "printf '%s\\n' \"$@\" >> \"$0.calls\"\n"
-                  "if [ \"$MCAT_TEST_FILEICON_FAILS\" = 1 ]; then exit 1; fi\n"
                   "icon=\"$2/Icon$(printf '\\r')\"\n"
                   "touch \"$icon\" && printf icon > \"$icon/..namedfork/rsrc\" || exit 1\n"
                   "/usr/bin/xattr -wx com.apple.FinderInfo "

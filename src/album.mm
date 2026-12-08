@@ -3,6 +3,7 @@
 #import <Foundation/Foundation.h>
 #import <AppKit/AppKit.h>
 #include <CommonCrypto/CommonDigest.h>
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <fcntl.h>
@@ -171,8 +172,34 @@ bool shared_release(NSDictionary* doc, NSString* title, NSString* store, NSStrin
 
 bool set_native_folder_icon(const fs::path& folder, const fs::path& cover) {
     @autoreleasepool {
-        NSImage* image = [[NSImage alloc] initWithContentsOfFile:ns(cover.string())];
-        return image.isValid && [NSWorkspace.sharedWorkspace setIcon:image forFile:ns(folder.string()) options:0];
+        @try {
+            NS_VALID_UNTIL_END_OF_SCOPE NSImage* source = [[NSImage alloc] initWithContentsOfFile:ns(cover.string())];
+            CGImageRef original = [source CGImageForProposedRect:nullptr context:nil hints:nil];
+            if (!original) return false;
+            // IconServices accepts a square bitmap at a standard icon size.
+            // Give non-square art transparent margins and keep the original JPEG.
+            constexpr size_t side = 512;
+            const auto width = CGImageGetWidth(original), height = CGImageGetHeight(original);
+            if (!width || !height) return false;
+            const CGFloat scale = CGFloat(side) / std::max(width, height);
+            const CGFloat w = width * scale, h = height * scale;
+            CGColorSpaceRef colors = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+            if (!colors) return false;
+            CGContextRef canvas = CGBitmapContextCreate(nullptr, side, side, 8, 0, colors, kCGImageAlphaPremultipliedLast);
+            CGColorSpaceRelease(colors);
+            if (!canvas) return false;
+            CGContextClearRect(canvas, CGRectMake(0, 0, side, side));
+            CGContextSetInterpolationQuality(canvas, kCGInterpolationHigh);
+            CGContextDrawImage(canvas, CGRectMake((side - w) / 2, (side - h) / 2, w, h), original);
+            CGImageRef pixels = CGBitmapContextCreateImage(canvas);
+            CGContextRelease(canvas);
+            if (!pixels) return false;
+            NSImage* icon = [[NSImage alloc] initWithCGImage:pixels size:NSMakeSize(side, side)];
+            CGImageRelease(pixels);
+            return icon && [NSWorkspace.sharedWorkspace setIcon:icon forFile:ns(folder.string()) options:0];
+        } @catch (NSException* exception) {
+            return false;
+        }
     }
 }
 

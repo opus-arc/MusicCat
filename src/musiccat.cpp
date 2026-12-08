@@ -1197,13 +1197,10 @@ void apply_folder_icon(const std::filesystem::path& folder, const std::filesyste
         if (bytes == static_cast<ssize_t>(sizeof(saved)) && saved[0] == *source && saved[1] == *before)
             return;
     }
-    const bool applied = executable_exists("fileicon") &&
-        run_process({"fileicon", "set", folder.string(), cover.string()}, false).status == 0;
-    auto after = installed_icon();
-    if (!applied || !after) {
-        if (set_native_folder_icon(folder, cover)) after = installed_icon();
-        else after.reset();
-    }
+    auto after = set_native_folder_icon(folder, cover) ? installed_icon() : std::nullopt;
+    if (!after && executable_exists("fileicon") &&
+        run_process({"fileicon", "set", folder.string(), cover.string()}, false).status == 0)
+        after = installed_icon();
     if (!after) {
         logger.warn("Could not apply the cover to " + folder.string());
         return;
