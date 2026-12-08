@@ -399,31 +399,45 @@ function run(argv) {
             const pending = dialogs(app);
             if (pending.length) blocked(pending[0]);
         }
-        checkDialogs();
-        music.activate();
-        music.reveal(track);
-        for (let i = 0; i < 15 && (!app.frontmost() || !app.windows.length); ++i) delay(0.1);
-        if (!app.frontmost() || !app.windows.length) throw Error("unlock the Mac and show Music to remove downloads");
-        function checkSelection() {
+        function targetSelected() {
             const selection = music.selection();
-            if (!app.frontmost() || selection.length !== 1 || selection[0].persistentID() !== args.id ||
-                selection[0].location().toString() !== args.path || music.browserWindows[0].view.persistentID() !== selectedListID)
+            return selection.length === 1 && selection[0].persistentID() === args.id &&
+                selection[0].location().toString() === args.path && music.browserWindows[0].view.persistentID() === selectedListID;
+        }
+        function checkSelection() {
+            if (!app.frontmost() || !targetSelected())
                 throw Error("Music did not select exactly the requested buffer track");
         }
-        checkDialogs();
-        checkSelection();
+        function revealTrack() {
+            checkDialogs();
+            music.activate();
+            music.reveal(track);
+            // Music can return from reveal before the new selection and its playlist view are visible.
+            for (let poll = 0; poll < 15; ++poll) {
+                if (app.frontmost() && app.windows.length) {
+                    checkDialogs();
+                    try { if (targetSelected()) return; }
+                    catch (error) { if (![-1719, -1728].includes(error.errorNumber)) throw error; }
+                }
+                delay(0.1);
+            }
+            if (!app.frontmost() || !app.windows.length) throw Error("unlock the Mac and show Music to remove downloads");
+            checkDialogs();
+            checkSelection();
+        }
+        revealTrack();
         const songNames = ["Song", "歌曲", "曲"];
         const removeNames = ["Remove Download", "移除下载", "移除下載項目", "移除下載", "ダウンロードしたものを削除", "ダウンロードを削除"];
         const bars = app.menuBars[0].menuBarItems().filter(x => songNames.includes(x.name()));
         if (bars.length !== 1) throw Error("cannot identify the Music Song menu");
         const bar = bars[0];
+        function checkMenu() {
+            if (!app.frontmost() || !bar.selected())
+                throw Error("Music Song menu changed before removing the download");
+        }
         let requested = false;
         for (let attempt = 0; attempt < 3 && !requested; ++attempt) {
-            if (attempt) {
-                checkDialogs();
-                music.activate();
-                music.reveal(track);
-            }
+            if (attempt) revealTrack();
             delay(0.2);
             checkDialogs();
             checkSelection();
@@ -432,14 +446,18 @@ function run(argv) {
                 for (let poll = 0; poll < 4 && app.frontmost(); ++poll) {
                     const items = bar.menus[0].menuItems().filter(x => removeNames.includes(x.name()));
                     if (items.length === 1 && items[0].enabled()) {
+                        // Music defers selection Apple events while AppKit is tracking a menu.
+                        // Changing the selection in the window dismisses the menu we opened.
+                        checkMenu();
                         requested = true; // Never repeat a click whose outcome is uncertain.
                         items[0].click();
                         break;
                     }
                     delay(0.12);
                 }
+                if (!requested) checkMenu();
             } finally {
-                if (!requested && app.frontmost() && !dialogs(app).length) se.keyCode(53);
+                if (!requested && app.frontmost() && bar.selected() && !dialogs(app).length) se.keyCode(53);
             }
         }
         if (!requested) throw Error("Remove Download is unavailable for this track");

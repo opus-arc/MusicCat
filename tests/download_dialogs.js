@@ -11,17 +11,25 @@ function run(argv) {
     function check(label, options, expectedClicks, expectError) {
         const path = options.path || "/test/music.movpkg", clicks = [];
         let requested = false, polls = 0, enableChecks = 0, activations = 0;
+        let selectionReads = 0, menuOpened = false;
         const track = {class: () => "fileTrack", persistentID: () => id, location: () => path,
             cloudStatus: () => options.cloud || "subscription"};
+        const otherTrack = {persistentID: () => "AAAAAAAAAAAAAAAA"};
         const buffer = {description: () => "MusicCat " + token, persistentID: () => pid,
             tracks: {whose: () => () => [track]}};
         const music = {libraryPlaylists: [{}], userPlaylists: {whose: () => () => [buffer]},
             playlists: {whose: () => () => [buffer]},
             activate() { ++activations; }, reveal() {}, browserWindows: [{view: {persistentID: () => options.view || pid}}],
-            selection: () => requested && options.selectionChanged ? [] : [track]};
+            selection() {
+                if (menuOpened) throw Error("Music selection query while Song menu is tracking");
+                if (++selectionReads <= (options.delayedSelection || 0)) return [];
+                if (requested && options.selectionChanged)
+                    return [otherTrack];
+                return [track];
+            }};
         const button = name => ({name: () => name, enabled: () => name !== options.disabled &&
             (name !== command || ++enableChecks > (options.enableAfter || 0)),
-            click: () => { clicks.push(name); if (name === command) requested = true; }});
+            click: () => { clicks.push(name); if (name === command) { requested = true; menuOpened = false; } }});
         const alert = {subrole: () => "AXDialog", staticTexts: {value: () => [options.title || title]},
             buttons: () => (options.buttons || original).map(button)};
         function windows() {
@@ -30,10 +38,13 @@ function run(argv) {
             return shown && !options.sheet ? [alert, main] : [main];
         }
         Object.defineProperty(windows, "length", {value: 1});
-        const menu = {name: () => "歌曲", click() {}, selected: () => false, menus: [{
-            menuItems: () => [button("从资料库删除"), button(command)]}]};
+        const menu = {name: () => "歌曲", click() { menuOpened = true; }, selected: () => menuOpened, menus: [{
+            menuItems() {
+                if (options.changedWhileMenuOpen) menuOpened = false;
+                return [button("从资料库删除"), button(command)];
+            }}]};
         const app = {frontmost: () => true, windows, menuBars: [{menuBarItems: () => [menu]}]};
-        const events = {applicationProcesses: {byName: () => app}, keyCode() {}};
+        const events = {applicationProcesses: {byName: () => app}, keyCode() { menuOpened = false; }};
         const files = {NSFileManager: {defaultManager: {fileExistsAtPath: () => !options.noDialog}}};
         const invoke = bridge(name => name === "Music" ? music : events, () => {}, files);
         let error;
@@ -46,6 +57,9 @@ function run(argv) {
     }
     check("subscription file dialog", {delay: 3}, [command, "删除文件"], false);
     check("source playlist download", {sourceOnly: true, delay: 3}, [command, "删除文件"], false);
+    check("selection settles after reveal", {sourceOnly: true, delayedSelection: 2, noDialog: true}, [command], false);
+    check("selection remains unavailable", {sourceOnly: true, delayedSelection: 100}, [], true);
+    check("selection changes while Song menu is open", {sourceOnly: true, changedWhileMenuOpen: true}, [], true);
     check("different source selection", {sourceOnly: true, view: "AAAAAAAAAAAAAAAA"}, [], true);
     check("track outside local buffer", {sourceOnly: true, order: []}, [], true);
     check("download sheet", {sheet: true, buttons: [command, "取消"]}, [command, command], false);
