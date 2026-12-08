@@ -1421,8 +1421,11 @@ class Playlist:
         for attempt in range(2):
             status = self.pipeline.wait(job["proc"], self.downloads.pump, job["deadline"])
             self.library.refresh(force=True)
-            if self.library.verify(ident, rebuild=True):
+            if self.library.verify(ident, rebuild=status != os.EX_DATAERR):
                 self.library.identify(ident, job["catalog"], recorded=True)
+                break
+            if status == os.EX_DATAERR:
+                self.failed(ident, "Transkun found no played notes in this recording")
                 break
             if self.wait_for_space(job, drain=False):
                 raise ControllerRestart(f"space restored; resuming checked audio for {ident}")

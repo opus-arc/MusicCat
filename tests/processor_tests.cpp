@@ -97,6 +97,7 @@ void test_midi_only(const std::filesystem::path& root, const std::filesystem::pa
     processor.enqueue(std::move(muted_tail));
     processor.enqueue(make_job("failed-model", "Failed conversion"));
     processor.enqueue(make_job("truncated", "Incomplete MIDI"));
+    processor.enqueue(make_job("empty-model", "No played notes"));
     processor.enqueue(make_job("first", "New album"));
     processor.finish();
 
@@ -134,7 +135,8 @@ void test_midi_only(const std::filesystem::path& root, const std::filesystem::pa
             "transcribe the duration-limited stereo WAV with position-alignment tail padding");
     require(!std::filesystem::exists(library / ".Rejected") && !std::filesystem::exists(library / "Rejected") &&
             !std::filesystem::exists(library / "Failed conversion") &&
-            !std::filesystem::exists(library / "Incomplete MIDI") && !std::filesystem::exists(library / "Muted tail"),
+            !std::filesystem::exists(library / "Incomplete MIDI") && !std::filesystem::exists(library / "Muted tail") &&
+            !std::filesystem::exists(library / "No played notes"),
             "discard interrupted, QC-rejected and failed transcriptions before publishing");
     require(std::filesystem::is_empty(work), "clean all per-track audio, recorder logs and artwork");
 
@@ -422,13 +424,14 @@ int main() {
         script << "#!/bin/sh\n"
                   "case \"$1\" in\n"
                   "  *failed-model.transkun.wav) printf partial > \"$2\"; exit 1;;\n"
+                  "  *empty-model.transkun.wav) printf '\\115\\124\\150\\144\\000\\000\\000\\006\\000\\000\\000\\001\\000\\140\\115\\124\\162\\153\\000\\000\\000\\022\\000\\377\\001\\003\\220\\074\\144\\000\\220\\074\\000\\000\\074\\000\\000\\377\\057\\000' > \"$2\"; exit 0;;\n"
                   "  *truncated.transkun.wav) printf 'MThd\\000\\000\\000\\006\\000\\000\\000\\001\\000\\140"
                   "MTrk\\000\\000\\000\\004\\000' > \"$2\"; exit 0;;\n"
                   "esac\n"
                   "ffprobe -v error -show_entries stream=codec_name,sample_rate,channels:format=duration "
                   "-of default=nw=1 \"$1\" > \"$0.input\" || exit 1\n"
                   "printf 'MThd\\000\\000\\000\\006\\000\\000\\000\\001\\000\\140"
-                  "MTrk\\000\\000\\000\\004\\000\\377\\057\\000' > \"$2\"\n";
+                  "MTrk\\000\\000\\000\\013\\000\\220\\074\\144\\060\\074\\000\\000\\377\\057\\000' > \"$2\"\n";
     }
     {
         std::ofstream script(fake_midiscribe);

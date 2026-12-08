@@ -228,6 +228,27 @@ class PlaylistTests(unittest.TestCase):
         self.assertEqual(set(self.music.removed), set(ids))
         self.assertFalse(stages.files or self.music.buffers or c.j["failures"])
 
+    def test_empty_midi_retries_a_new_take_without_reconverting_the_same_audio(self):
+        ids = ["a", "b", "c"]
+        c = self.controller(ids)
+        stages = c.pipeline = StagedTakes(self.ledger)
+        recorded = []
+        def record(_, track):
+            recorded.append(track["id"])
+            stages.files.add(track["id"])
+        wait = stages.wait
+        def finish(proc, pump, deadline):
+            if stages.worker == "b" and recorded.count("b") == 1:
+                stages.worker = None
+                return os.EX_DATAERR
+            return wait(proc, pump, deadline)
+        c.record, stages.wait = record, finish
+        c.run()
+        self.assertEqual(recorded, ["a", "b", "c", "b"])
+        self.assertEqual(stages.conversions.count("b"), 2)
+        self.assertEqual(set(self.music.removed), set(ids))
+        self.assertFalse(stages.files or c.j["failures"])
+
     def test_resume_after_crossing_local_buffers_preserves_checked_audio(self):
         ids = ["a", "b", "c", "d"]
         stages = StagedTakes(self.ledger)

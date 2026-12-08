@@ -233,7 +233,8 @@ the library are preserved. Press Ctrl-C to finish queued transcriptions and exit
 
 - A fully optional two-stage notation pipeline:
   `captured audio -> Transkun -> MIDI -> midiscribe/MIDI2ScoreTransformer -> MusicXML`
-- `<Album>/midi/<Track>.mid` is created only after Transkun succeeds.
+- A published `<Album>/midi/<Track>.mid` contains at least one played note. If Transkun
+  returns a valid MIDI with no played notes, a managed playlist defers that track for a new take.
 - `<Album>/score/<Track>.musicxml` is created only when the `midiscribe` CLI and
   its model are installed and conversion succeeds. Missing tools or weights do
   not create empty folders and never prevent FLAC/M4A publication.

@@ -1079,31 +1079,99 @@ bool publish_if_absent(const std::filesystem::path& staged, const std::filesyste
     return std::filesystem::copy_file(staged, destination, std::filesystem::copy_options::skip_existing);
 }
 
-bool has_complete_midi_tracks(const std::filesystem::path& file) {
+enum class MidiContent { invalid, empty, notes };
+
+MidiContent read_midi_track(std::istream& input, std::uint32_t remaining) {
+    const auto byte = [&]() -> int {
+        if (!remaining) return -1;
+        --remaining;
+        return input.get();
+    };
+    const auto variable = [&]() -> std::optional<unsigned> {
+        unsigned value = 0;
+        for (int i = 0; i < 4; ++i) {
+            const int b = byte();
+            if (b < 0) break;
+            value = (value << 7) | (b & 127);
+            if (b < 128) return value;
+        }
+        return std::nullopt;
+    };
+    int running = 0;
+    bool found = false;
+    while (remaining) {
+        if (!variable()) break;
+        int first = byte();
+        if (first < 0) break;
+        if (first == 0xff || first == 0xf0 || first == 0xf7) {
+            running = 0;
+            const auto meta = first == 0xff ? byte() : -1;
+            if (first == 0xff && meta < 0) break;
+            const auto size = variable();
+            if (!size || *size > remaining) break;
+            if (meta == 0x2f) {
+                if (*size || remaining) break;
+                return found ? MidiContent::notes : MidiContent::empty;
+            }
+            if (*size && !input.seekg(*size, std::ios::cur)) break;
+            remaining -= *size;
+            continue;
+        }
+        if (first >= 0x80) {
+            if (first >= 0xf0) break;
+            running = first;
+            first = byte();
+        }
+        if (!running || first < 0 || first >= 128) break;
+        const int kind = running >> 4;
+        if (kind != 0xc && kind != 0xd) {
+            const int second = byte();
+            if (second < 0 || second >= 128) break;
+            if (kind == 9 && second > 0) found = true;
+        }
+    }
+    return MidiContent::invalid;
+}
+
+MidiContent midi_content(const std::filesystem::path& file) {
     std::ifstream input(file, std::ios::binary | std::ios::ate);
     const auto end = input.tellg();
     input.seekg(0);
     std::array<unsigned char, 14> header{};
     if (!input.read(reinterpret_cast<char*>(header.data()), header.size()) ||
-        std::memcmp(header.data(), "MThd\0\0\0\6", 8) != 0) return false;
+        std::memcmp(header.data(), "MThd\0\0\0\6", 8) != 0 || header[8] || header[9] > 2 ||
+        (!header[12] && !header[13])) return MidiContent::invalid;
     const unsigned tracks = (header[10] << 8) | header[11];
+    bool found = false;
     for (unsigned i = 0; i < tracks; ++i) {
         std::array<unsigned char, 8> chunk{};
         if (!input.read(reinterpret_cast<char*>(chunk.data()), chunk.size()) ||
-            std::memcmp(chunk.data(), "MTrk", 4) != 0) return false;
+            std::memcmp(chunk.data(), "MTrk", 4) != 0) return MidiContent::invalid;
         std::uint32_t length = 0;
         for (unsigned j = 4; j < chunk.size(); ++j) length = (length << 8) | chunk[j];
-        if (length == 0 || length > end - input.tellg()) return false;
-        input.seekg(length, std::ios::cur);
+        if (!length || length > end - input.tellg()) return MidiContent::invalid;
+        const auto content = read_midi_track(input, length);
+        if (content == MidiContent::invalid) return content;
+        if (content == MidiContent::notes) found = true;
     }
-    return tracks > 0 && input.tellg() == end;
+    if (!tracks || input.tellg() != end) return MidiContent::invalid;
+    return found ? MidiContent::notes : MidiContent::empty;
 }
 
 std::optional<PublishedFile> transcribe_midi(
     const ProcessingJob& job, const std::filesystem::path& audio, const std::filesystem::path& midi_folder,
-    const std::string& name, Logger& logger, double leading_trim = 0.0,
+    const std::string& name, Logger& logger, CaptureResult& result, double leading_trim = 0.0,
     std::optional<double> target_duration = std::nullopt) {
-    if (auto saved = previous_publication(job, "midi", midi_folder)) return saved;
+    const auto empty = [&]() -> std::optional<PublishedFile> {
+        logger.warn("Transkun returned no played notes for " + job.metadata.title);
+        result = CaptureResult::no_midi_notes;
+        return std::nullopt;
+    };
+    if (auto saved = previous_publication(job, "midi", midi_folder)) {
+        const auto content = midi_content(saved->path);
+        if (content == MidiContent::notes) return saved;
+        if (content == MidiContent::empty) return empty();
+    }
     auto wav = job.raw_flac;
     wav.replace_extension(".transkun.wav");
     auto midi = job.raw_flac;
@@ -1137,7 +1205,9 @@ std::optional<PublishedFile> transcribe_midi(
             settings = R"({"channels":"stereo"})";
         }
         run_process({"transkun", wav.string(), midi.string()}, true, std::chrono::hours(1), CommandOutput::diagnostic_tail);
-        if (!has_complete_midi_tracks(midi)) throw std::runtime_error("missing or incomplete MIDI output");
+        const auto content = midi_content(midi);
+        if (content == MidiContent::empty) return empty();
+        if (content == MidiContent::invalid) throw std::runtime_error("missing or incomplete MIDI output");
     } catch (const std::exception& exception) {
         logger.warn("Transkun failed for " + job.metadata.title + ": " + exception.what());
         return std::nullopt;
@@ -1262,20 +1332,21 @@ std::optional<std::filesystem::path> transcribe_score(const ProcessingJob& job, 
     }
 }
 
-void publish_capture(const Config& config, const ProcessingJob& job, Logger& logger,
+CaptureResult publish_capture(const Config& config, const ProcessingJob& job, Logger& logger,
                      double leading_trim, double target_duration) {
+    auto result = CaptureResult::processed;
     const auto album_folder = recording_album_folder(config, job.metadata);
     const std::string requested_name = sanitize_component(job.metadata.title);
     const auto midi_folder = album_folder / "midi";
     if (config.mode == RecordingMode::midi_only) {
-        if (auto midi = transcribe_midi(job, job.raw_flac, midi_folder, requested_name, logger, leading_trim, target_duration)) {
+        if (auto midi = transcribe_midi(job, job.raw_flac, midi_folder, requested_name, logger, result, leading_trim, target_duration)) {
             keep_midi_cover(job, midi_folder, logger);
             Artifacts artifacts{{"midi", midi->path}};
             const auto cover = midi_folder / "Cover.jpg";
             if (std::filesystem::is_regular_file(cover)) artifacts["cover"] = cover;
             save_album(config, album_folder, job.metadata, artifacts, job.artwork.has_value() || artifacts.contains("cover"), midi->input);
         }
-        return;
+        return result;
     }
 
     const auto flac_folder = album_folder / "flac";
@@ -1349,7 +1420,7 @@ void publish_capture(const Config& config, const ProcessingJob& job, Logger& log
     if (std::filesystem::is_regular_file(album_folder / "Cover.jpg")) artifacts["cover"] = album_folder / "Cover.jpg";
     if (transkun_available()) {
         try {
-            const auto midi = transcribe_midi(job, final_flac, midi_folder, final_name, logger);
+            const auto midi = transcribe_midi(job, final_flac, midi_folder, final_name, logger, result);
             if (midi) {
                 artifacts["midi"] = midi->path;
                 midi_input = midi->input;
@@ -1364,16 +1435,17 @@ void publish_capture(const Config& config, const ProcessingJob& job, Logger& log
     save_album(config, album_folder, job.metadata, artifacts, has_artwork || artifacts.contains("cover"), midi_input);
     logger.info("Saved: " + final_m4a.string());
     logger.info("Lossless archive: " + final_flac.string());
+    return result;
 }
 
 } // namespace
 
-void finish_checked_capture(const Config& config, const std::filesystem::path& checkpoint,
+CaptureResult finish_checked_capture(const Config& config, const std::filesystem::path& checkpoint,
                             const std::string& id, Logger& logger) {
     double leading_trim = 0.0, target_duration = 0.0;
     auto job = load_checked_capture(config, checkpoint, id, leading_trim, target_duration);
     logger.info("Processing queued audio: " + id + " " + job.metadata.title);
-    publish_capture(config, job, logger, leading_trim, target_duration);
+    return publish_capture(config, job, logger, leading_trim, target_duration);
 }
 
 void Processor::process(ProcessingJob job) {

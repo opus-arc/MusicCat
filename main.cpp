@@ -66,8 +66,8 @@ int cli_entry(int argc, char* argv[]) {
         if (mode != "m" && mode != "r") throw std::runtime_error("invalid processing mode");
         musiccat::Config config{argv[4], {}, mode == "m" ? musiccat::RecordingMode::midi_only : musiccat::RecordingMode::archive};
         musiccat::Logger logger(musiccat::log_path());
-        musiccat::finish_checked_capture(config, capture_directory(config, argv[5], argv[3]), argv[3], logger);
-        return EXIT_SUCCESS;
+        const auto result = musiccat::finish_checked_capture(config, capture_directory(config, argv[5], argv[3]), argv[3], logger);
+        return result == musiccat::CaptureResult::no_midi_notes ? EX_DATAERR : EXIT_SUCCESS;
     }
     if (argc >= 7 && argc <= 9 && std::string_view(argv[1]) == "--playlist-worker") {
         const std::string_view mode = argv[2], id = argv[3];

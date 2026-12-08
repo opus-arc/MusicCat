@@ -17,7 +17,7 @@
 
 namespace musiccat {
 
-inline constexpr const char* kVersion = "0.5.20";
+inline constexpr const char* kVersion = "0.5.21";
 
 struct Metadata {
     std::string id;
@@ -208,7 +208,8 @@ std::optional<std::string> capture_input_issue(const std::filesystem::path& diag
 bool run_service(const Config& config, Logger& logger, bool stop_after_first_attempt = false,
                  const std::string& expected_id = {}, int ready_fd = -1,
                  const std::string& downloaded_path = {}, const std::filesystem::path& checkpoint = {});
-void finish_checked_capture(const Config& config, const std::filesystem::path& checkpoint,
+enum class CaptureResult { processed, no_midi_notes };
+CaptureResult finish_checked_capture(const Config& config, const std::filesystem::path& checkpoint,
                             const std::string& id, Logger& logger);
 void run_playlist(const Config& config, Logger& logger, const std::string& name, int batch_size, const std::string& quality);
 void run_diagnostics(const Config& config, Logger& logger);
