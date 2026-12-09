@@ -1680,7 +1680,15 @@ class Playlist:
             if ident not in checked:
                 continue
             self.library.refresh(force=True)
-            if self.library.verify(ident, rebuild=True):
+            published = self.library.verify(ident, rebuild=True)
+            if published and owners and ident in self.j["owned"]:
+                try:
+                    self.settle_track(ident, owners[ident], True)
+                except (RuntimeError, subprocess.SubprocessError) as error:
+                    raise ControllerRestart(f"checked capture cleanup for {ident}: {error}") from error
+                # A file that failed fresh validation stays owned and can be rebuilt from the take.
+                published = ident not in self.j["owned"]
+            if published:
                 self.pipeline.discard(ident)
                 continue
             print(f"Resuming verified audio without playback: {ident}", flush=True)
@@ -1994,6 +2002,14 @@ class Playlist:
             print(f"Retrying a previously rejected Music download: {ident}", flush=True)
             return
 
+    def extend_local_batch(self, members, pending):
+        # Plan future tracks in source order. DownloadWindow checks capacity before every transfer.
+        retiring = (self.j.get("retiring") or {}).get("order", [])
+        while len(members) < self.batch and pending:
+            if pending[0] in retiring or self.silent_retry(pending[0]):
+                break
+            members.append(pending.popleft())
+
     def process_batches(self, pending, resume_batch):
         promoted = set()
         while pending or resume_batch:
@@ -2009,13 +2025,21 @@ class Playlist:
                 ids, resume_batch = resume_batch, []
                 pending = deque(i for i in pending if i not in ids)
                 reuse = self.j["active"]
+                if self.processing and reuse.get("sourceOnly") and len(ids) < self.batch:
+                    self.extend_local_batch(ids, pending)
+                    reuse["order"] = ids
             elif free <= 0:
                 held = [i for i in pending if i in self.j["owned"] or isinstance(self.downloads.ready.get(i), dict)]
                 ids = ([i for i in held if not self.silent_retry(i)] or held)[: self.batch]
                 if not ids:
                     break
-                for i in ids:
-                    pending.remove(i)
+                if self.processing and ids[0] == pending[0] and not self.silent_retry(ids[0]):
+                    # A short buffer here would drain the preceding batch before starting the next track.
+                    ids = [pending.popleft()]
+                    self.extend_local_batch(ids, pending)
+                else:
+                    for i in ids:
+                        pending.remove(i)
             else:
                 # A native transfer can finish after its timeout and occupy a slot for days.
                 ids = self.downloads.late_downloads(pending)

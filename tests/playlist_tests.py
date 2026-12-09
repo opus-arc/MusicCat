@@ -266,6 +266,100 @@ class PlaylistTests(unittest.TestCase):
         self.assertEqual(self.music.removed, ids)
         self.assertFalse(c.j["failures"] or c.j["owned"])
 
+    def test_full_download_window_keeps_the_following_capture_in_order(self):
+        self.check_full_window_rollover(resume=False)
+
+    def test_resume_extends_short_source_buffer_while_previous_audio_converts(self):
+        self.check_full_window_rollover(resume=True)
+
+    def check_full_window_rollover(self, *, resume):
+        previous = ["old1", "old2", "old3"]
+        following = ["ready", "next", "third", "last"]
+        ids = previous + following
+        c = self.controller(ids, 4)
+        stages = c.pipeline = StagedTakes(self.ledger)
+        owned = [*previous, "ready"]
+        self.music("download", ids=owned)
+        for ident in owned:
+            c.j["owned"][ident] = {"path": str(self.music.paths[ident])}
+        source = {"sourceOnly": True, "pid": c.j["source"]}
+        older = dict(source, token="previous", order=previous)
+        c.j.update(retiring=older, pending=following)
+        stages.files.update(previous)
+        captured = []
+
+        def record(active, track):
+            ident = track["id"]
+            if ident == "next":
+                self.assertIn(stages.worker, previous)
+                self.assertIn("old3", stages.files)
+                self.assertEqual(json.loads(c.path.read_bytes())["active"]["order"], following)
+            self.assertLess(len(stages.files), 4)
+            self.assertTrue(set(self.music.removed) <= self.ledger.done)
+            stages.files.add(ident)
+            captured.append(ident)
+
+        if resume:
+            c.j.update(active=dict(source, token="current", order=["ready"]),
+                       processing={"id": "old1", "seconds": 12, "catalog": None},
+                       waitingCaptures=[{"id": i, "seconds": 12, "catalog": None} for i in previous[1:]])
+            c.save()
+            c = self.controller(ids, 4)
+            c.pipeline, c.record = stages, record
+            c.run()
+        else:
+            c.record = record
+            with p.ThreadPoolExecutor(max_workers=1) as pool:
+                c.downloads = p.DownloadWindow(c, pool)
+                for ident in previous:
+                    c.queue_capture(ident, None, 12, older)
+                c.process_batches(p.deque(following), [])
+        self.assertEqual(captured, following)
+        self.assertEqual(stages.conversions, ids)
+        self.assertEqual(self.music.removed, ids)
+        self.assertLessEqual(self.music.max_owned, 4)
+        self.assertFalse(c.j["owned"] or c.j["pending"] or c.j.get("retiring"))
+
+    def test_resume_releases_owned_download_of_a_published_checkpoint(self):
+        ids = ["done", "local", "old", "next"]
+        c = self.controller(ids, 3)
+        stages = c.pipeline = StagedTakes(self.ledger)
+        self.music("download", ids=ids[:3])
+        for ident in ["done", "old"]:
+            path = str(self.music.paths[ident])
+            c.j["owned"][ident] = {"path": path, "fileIdentity": c.file_identity(path)}
+        source = {"sourceOnly": True, "pid": c.j["source"]}
+        c.j.update(retiring=dict(source, token="old", order=ids[:3]),
+                   active=dict(source, token="active", order=["next"]),
+                   processing={"id": "done", "seconds": 12, "catalog": None})
+        stages.files.update(ids[:3])
+        self.ledger.done.update(["done", "local"])
+        c.recover_captures()
+        self.assertNotIn("done", c.j["owned"])
+        self.assertEqual(self.music.removed, ["done"])
+        self.assertTrue(self.music.paths["local"].is_file())
+        self.assertEqual(stages.worker, "old")
+        self.assertEqual(stages.files, {"old"})
+
+    def test_recovery_keeps_the_checkpoint_when_a_download_was_replaced(self):
+        c = self.controller(["done", "next"])
+        stages = c.pipeline = StagedTakes(self.ledger)
+        self.music("download", ids=["done"])
+        path = self.music.paths["done"]
+        c.j["owned"]["done"] = {"path": str(path), "fileIdentity": c.file_identity(path)}
+        replacement = path.with_suffix(".replacement")
+        replacement.write_bytes(b"replacement download")
+        replacement.replace(path)
+        c.j["active"] = dict(sourceOnly=True, pid=c.j["source"], token="current", order=["done", "next"])
+        self.ledger.done.add("done")
+        stages.files.add("done")
+        with self.assertRaisesRegex(p.ControllerRestart, "file was replaced"):
+            c.recover_captures()
+        self.assertEqual(path.read_bytes(), b"replacement download")
+        self.assertEqual(stages.files, {"done"})
+        self.assertEqual(c.j["failures"]["done"]["stage"], "removeDownload")
+        self.assertFalse(self.music.removed)
+
     def test_repeated_id_at_head_of_saved_batch_does_not_wait_for_the_previous_batch(self):
         ids = ["old", "retry", "next", "last"]
         c = self.controller(ids, 4)
