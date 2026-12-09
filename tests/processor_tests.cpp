@@ -291,6 +291,69 @@ void test_checked_capture(const std::filesystem::path& root, const std::filesyst
     }
 }
 
+
+void test_clipping(const std::filesystem::path& root, musiccat::Logger& logger) {
+    namespace fs = std::filesystem;
+    const auto pcm = root / "clip-fixture.pcm", audio = root / "clip-fixture.flac";
+    {
+        std::ofstream stream(pcm, std::ios::binary);
+        for (int i = 0; i < 3 * 48000; ++i) {
+            std::array<int16_t, 2> frame{static_cast<int16_t>((i % 127 - 63) * 200), 2000};
+            if (i < 1000) frame[0] = INT16_MIN;
+            if (i == 48000 + 4000) frame[0] = INT16_MAX;
+            if (i >= 48000 + 8192 - 4 && i < 48000 + 8192 + 10) frame[1] = INT16_MAX;
+            stream.write(reinterpret_cast<const char*>(frame.data()), sizeof(frame));
+        }
+    }
+    require(std::system(("ffmpeg -v error -y -f s16le -ar 48000 -ac 2 -i " + quote(pcm) +
+                         " -c:a flac " + quote(audio)).c_str()) == 0, "encode clipping fixture");
+    require(!musiccat::capture_clipping_issue(audio, 1.0, 0.12),
+            "ignore an isolated full-scale peak and clipping outside the aligned interval");
+    auto issue = musiccat::capture_clipping_issue(audio, 1.0, 0.30);
+    require(issue && issue->find("channel 2") != std::string::npos, "detect short right-only clipping across PCM blocks");
+    require(musiccat::capture_clipping_issue(audio, 0, 0.1).has_value(), "detect negative rail clipping");
+
+    for (auto mode : {musiccat::RecordingMode::midi_only, musiccat::RecordingMode::archive}) {
+        const bool midi = mode == musiccat::RecordingMode::midi_only;
+        musiccat::Config config{root / (midi ? "clip-midi" : "clip-archive"), "unused", mode};
+        const auto work = config.output / ".mcat-work" / "take-1";
+        const auto queued = config.output / ".mcat-queues" / "checked" / "1122334455667788";
+        fs::create_directories(work);
+        musiccat::ProcessingJob job;
+        job.metadata.id = "1122334455667788";
+        job.metadata.title = "Clipped";
+        job.metadata.album = "Clipping test";
+        job.metadata.duration_seconds = 2;
+        job.raw_flac = work / "1.flac";
+        fs::copy_file(audio, job.raw_flac);
+        job.checkpoint = queued;
+        job.candidate_complete = true;
+        job.leading_trim_seconds = 1;
+        musiccat::Processor processor(config, logger);
+        processor.enqueue(std::move(job));
+        bool rejected = false;
+        try { processor.finish(); } catch (const musiccat::ClippedCapture&) { rejected = true; }
+        require(rejected && !fs::exists(queued) && !fs::exists(config.output / "Mcat Library" / "Clipping test"),
+                "reject before checkpointing or starting transcription");
+        // Old checkpoints have a verified file hash and no record of a clipping check.
+        musiccat::ProcessingJob legacy;
+        legacy.metadata.id = "1122334455667788";
+        legacy.metadata.title = "Legacy";
+        legacy.metadata.album = "Clipping test";
+        legacy.metadata.duration_seconds = 2;
+        fs::create_directories(work);
+        legacy.raw_flac = work / "1.flac";
+        fs::copy_file(audio, legacy.raw_flac, fs::copy_options::overwrite_existing);
+        legacy.checkpoint = queued;
+        musiccat::save_checked_capture(config, legacy, 1, 2);
+        rejected = false;
+        try { musiccat::finish_checked_capture(config, queued, legacy.metadata.id, logger); }
+        catch (const musiccat::ClippedCapture&) { rejected = true; }
+        require(rejected && !fs::exists(config.output / "Mcat Library" / "Clipping test"),
+                "recheck older staged audio before publishing any file");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -317,6 +380,7 @@ int main() {
             "generate a synthetic capture with head and tail padding");
 
     musiccat::Logger logger(root / "test.log");
+    test_clipping(root, logger);
     musiccat::Config config{root / "output", "unused"};
     const auto seeded_album = config.output / "Mcat Library" / "Synthetic Album";
     const auto seeded_mirror = config.output / ".mcat-index" / "Synthetic Album.json";

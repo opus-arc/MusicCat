@@ -236,6 +236,19 @@ sys.exit(os.EX_UNAVAILABLE if attempt <= 3 else 0)
                 p.restore_download_quality(lambda action, **args: external, path)
                 self.assertFalse(path.exists())
 
+    def test_explicit_handoff_passes_its_settings_session_to_the_new_owner(self):
+        seen = []
+        def inspect(command, fd, **kwargs):
+            seen.append(os.environ["MCAT_SETTINGS_SESSION"])
+            self.assertNotIn("MCAT_CONTINUE_SETTINGS_SESSION", os.environ)
+            return 0
+
+        args = ["supervisor", "controller", "mcat", str(self.root), "device", "m", "test", "10", "aac", "fixture"]
+        with patch.dict(os.environ, HOME=str(self.root), MCAT_CONTINUE_SETTINGS_SESSION="known-session"), \
+                patch.object(supervisor, "supervise", side_effect=inspect), patch.object(sys, "argv", args):
+            self.assertEqual(supervisor.main(), 0)
+        self.assertEqual(seen, ["known-session"])
+
     def test_foreground_owner_restores_settings_once_after_controller_retries(self):
         child = """
 import json, os, sys

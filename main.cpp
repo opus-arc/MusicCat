@@ -263,6 +263,9 @@ int cli_entry(int argc, char* argv[]) {
 int main(int argc, char* argv[]) {
     try {
         return cli_entry(argc, argv);
+    } catch (const musiccat::ClippedCapture& error) {
+        std::cerr << "mcat: rejected capture: " << error.what() << '\n';
+        return EX_IOERR;
     } catch (const std::exception& error) {
         std::cerr << "mcat: " << error.what() << '\n';
         return EXIT_FAILURE;

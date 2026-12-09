@@ -263,6 +263,12 @@ class PlaylistTests(unittest.TestCase):
         self.assertFalse(stages.files or self.music.buffers or c.j["failures"])
 
     def test_empty_midi_retries_a_new_take_without_reconverting_the_same_audio(self):
+        self.check_bad_take_retried(os.EX_DATAERR)
+
+    def test_clipped_audio_retries_a_new_take_without_reconverting_the_same_audio(self):
+        self.check_bad_take_retried(os.EX_IOERR)
+
+    def check_bad_take_retried(self, exit_code):
         ids = ["a", "b", "c"]
         c = self.controller(ids)
         stages = c.pipeline = StagedTakes(self.ledger)
@@ -274,7 +280,7 @@ class PlaylistTests(unittest.TestCase):
         def finish(proc, pump, deadline):
             if stages.worker == "b" and recorded.count("b") == 1:
                 stages.worker = None
-                return os.EX_DATAERR
+                return exit_code
             return wait(proc, pump, deadline)
         c.record, stages.wait = record, finish
         c.run()

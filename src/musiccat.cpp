@@ -1,4 +1,6 @@
 #include "musiccat.hpp"
+
+#include <AudioToolbox/AudioToolbox.h>
 #include "album.hpp"
 #include "command.hpp"
 #include "scripts.hpp"
@@ -1443,10 +1445,88 @@ CaptureResult publish_capture(const Config& config, const ProcessingJob& job, Lo
 
 } // namespace
 
+std::optional<std::string> capture_clipping_issue(const std::filesystem::path& audio, double trim, double duration) {
+    // Inspect original channels at their native rate. Summing channels or resampling can hide rail plateaus.
+    const auto* path = reinterpret_cast<const UInt8*>(audio.c_str());
+    CFURLRef url = CFURLCreateFromFileSystemRepresentation(nullptr, path, audio.native().size(), false);
+    if (!url) throw std::runtime_error("could not open capture for clipping inspection");
+    const ScopeExit release_url([&] { CFRelease(url); });
+    ExtAudioFileRef reader = nullptr;
+    auto check = [](OSStatus status) {
+        if (status != noErr)
+            throw std::runtime_error("could not inspect captured PCM for clipping (Core Audio " +
+                                     std::to_string(status) + ")");
+    };
+    check(ExtAudioFileOpenURL(url, &reader));
+    const ScopeExit close_reader([&] { ExtAudioFileDispose(reader); });
+    AudioStreamBasicDescription source{};
+    UInt32 size = sizeof(source);
+    check(ExtAudioFileGetProperty(reader, kExtAudioFileProperty_FileDataFormat, &size, &source));
+    const auto channels = source.mChannelsPerFrame;
+    const double rate = source.mSampleRate;
+    if (!channels || channels > 64 || !std::isfinite(rate) || rate <= 0 || rate > 768000 ||
+        !std::isfinite(trim) || trim < 0 || !std::isfinite(duration) || duration <= 0)
+        throw std::runtime_error("invalid capture format or clipping inspection interval");
+    AudioStreamBasicDescription pcm{};
+    pcm.mSampleRate = rate;
+    pcm.mFormatID = kAudioFormatLinearPCM;
+    pcm.mFormatFlags = kAudioFormatFlagsNativeFloatPacked;
+    pcm.mChannelsPerFrame = channels;
+    pcm.mBitsPerChannel = 32;
+    pcm.mFramesPerPacket = 1;
+    pcm.mBytesPerPacket = pcm.mBytesPerFrame = channels * sizeof(float);
+    check(ExtAudioFileSetProperty(reader, kExtAudioFileProperty_ClientDataFormat, sizeof(pcm), &pcm));
+    if (trim > 0) check(ExtAudioFileSeek(reader, std::llround(trim * rate)));
+    const auto limit = std::llround(duration * rate);
+    // A rail plateau of at least 0.15 ms distinguishes hard saturation from a single full-scale peak.
+    const unsigned minimum = std::max(3u, static_cast<unsigned>(std::ceil(rate * 0.00015)));
+    constexpr float rail = 32767.0f / 32768.0f;  // Positive full scale of 16-bit PCM.
+    std::vector<float> samples(8192 * channels), previous(channels);
+    std::vector<unsigned> run(channels);
+    std::vector<bool> sharp_entry(channels);
+    long long read = 0;
+    while (read < limit) {
+        UInt32 frames = static_cast<UInt32>(std::min<long long>(8192, limit - read));
+        AudioBufferList buffers{1, {{channels, frames * pcm.mBytesPerFrame, samples.data()}}};
+        check(ExtAudioFileRead(reader, &frames, &buffers));
+        if (!frames) break;
+        for (UInt32 f = 0; f < frames; ++f) {
+            for (UInt32 ch = 0; ch < channels; ++ch) {
+                const float sample = samples[f * channels + ch];
+                if (std::abs(sample) < rail) {
+                    run[ch] = 0;
+                } else {
+                    if (run[ch] && sample == previous[ch]) {
+                        ++run[ch];
+                    } else {
+                        run[ch] = 1;
+                        sharp_entry[ch] = (read || f) && std::abs(sample - previous[ch]) > 0.001f;
+                    }
+                    // A hard corner followed by three identical rail samples also catches short clipped transients.
+                    if (run[ch] >= minimum || (sharp_entry[ch] && run[ch] >= 3)) {
+                        const double at = (read + f + 1 - run[ch]) / rate;
+                        return "digital clipping on channel " + std::to_string(ch + 1) + " at " +
+                               std::to_string(at) + " s (" + std::to_string(run[ch]) +
+                               " consecutive full-scale samples)";
+                    }
+                }
+                previous[ch] = sample;
+            }
+        }
+        read += frames;
+    }
+    if (!read) throw std::runtime_error("empty capture during clipping inspection");
+    return std::nullopt;
+}
+
 CaptureResult finish_checked_capture(const Config& config, const std::filesystem::path& checkpoint,
                             const std::string& id, Logger& logger) {
     double leading_trim = 0.0, target_duration = 0.0;
     auto job = load_checked_capture(config, checkpoint, id, leading_trim, target_duration);
+    if (!job.clipping_checked) {
+        if (auto issue = capture_clipping_issue(job.raw_flac, leading_trim, target_duration))
+            throw ClippedCapture(*issue);
+    }
     logger.info("Processing queued audio: " + id + " " + job.metadata.title);
     return publish_capture(config, job, logger, leading_trim, target_duration);
 }
@@ -1547,6 +1627,15 @@ void Processor::process(ProcessingJob job) {
         reject("near-silent interval covers at least 90% of the recording and 60 seconds");
         return;
     }
+    // volumedetect rounds to 0.1 dB. Only its top bin can contain a digital rail.
+    if (peak_db >= -0.05) {
+        if (auto issue = capture_clipping_issue(job.raw_flac, leading_trim, target_duration)) {
+            reject(*issue);
+            if (!job.checkpoint.empty()) throw ClippedCapture(*issue);
+            return;
+        }
+    }
+    job.clipping_checked = true;
     logger_.info("Audio QC: " + std::to_string(effective_duration) + " s, mean " +
                  std::to_string(mean_db) + " dBFS, peak " + std::to_string(peak_db) + " dBFS");
 

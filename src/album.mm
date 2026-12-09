@@ -251,6 +251,7 @@ void save_checked_capture(const Config& config, const ProcessingJob& job, double
         NSMutableDictionary* doc = [@{@"schema":@1, @"metadata":tags, @"seconds":@(job.metadata.duration_seconds),
             @"mode":config.mode == RecordingMode::midi_only ? @"m" : @"r",
             @"trim":@(trim), @"duration":@(duration), @"audio":capture_file(job.raw_flac, work)} mutableCopy];
+        if (job.clipping_checked) doc[@"clippingCheckVersion"] = @1;
         if (job.artwork) doc[@"artwork"] = capture_file(*job.artwork, work);
         for (const char* key : {"MCAT_MIDI_INPUT", "MCAT_MIDI_EQ_CURVE"}) {
             if (const char* value = getenv(key)) doc[ns(key)] = ns(value);
@@ -294,6 +295,7 @@ ProcessingJob load_checked_capture(const Config& config, const fs::path& directo
         if (!std::isfinite(trim) || trim < 0 || !std::isfinite(duration) || duration <= 0 ||
             !std::isfinite(job.metadata.duration_seconds) || job.metadata.duration_seconds <= 0)
             throw std::runtime_error("invalid checked capture timing");
+        job.clipping_checked = [doc[@"clippingCheckVersion"] isEqual:@1];
         job.checkpoint = directory;
         job.raw_flac = checked_file(directory, doc[@"audio"]);
         if (doc[@"artwork"]) job.artwork = checked_file(directory, doc[@"artwork"]);

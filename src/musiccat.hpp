@@ -11,6 +11,7 @@
 #include <optional>
 #include <queue>
 #include <stop_token>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -159,6 +160,7 @@ struct ProcessingJob {
     std::optional<std::filesystem::path> artwork;
     std::future<Enrichment> enrichment;
     bool candidate_complete = false;
+    bool clipping_checked = false;
     std::optional<double> leading_trim_seconds;
     std::string disposition_reason;
 };
@@ -208,6 +210,11 @@ std::optional<std::string> capture_input_issue(const std::filesystem::path& diag
 bool run_service(const Config& config, Logger& logger, bool stop_after_first_attempt = false,
                  const std::string& expected_id = {}, int ready_fd = -1,
                  const std::string& downloaded_path = {}, const std::filesystem::path& checkpoint = {});
+class ClippedCapture : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+std::optional<std::string> capture_clipping_issue(const std::filesystem::path& audio, double trim, double duration);
 enum class CaptureResult { processed, no_midi_notes };
 CaptureResult finish_checked_capture(const Config& config, const std::filesystem::path& checkpoint,
                             const std::string& id, Logger& logger);

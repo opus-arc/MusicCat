@@ -28,7 +28,7 @@ add_library(musiccat_core STATIC
 )
 target_include_directories(musiccat_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src)
 target_include_directories(musiccat_core PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
-target_link_libraries(musiccat_core PRIVATE "-framework Foundation" "-framework AppKit" "-framework CoreGraphics")
+target_link_libraries(musiccat_core PRIVATE "-framework AudioToolbox" "-framework Foundation" "-framework AppKit" "-framework CoreGraphics")
 set_source_files_properties(src/album.mm PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
 target_compile_options(musiccat_core PRIVATE -Wall -Wextra -Wpedantic)
 

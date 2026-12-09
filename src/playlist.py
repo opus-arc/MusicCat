@@ -985,6 +985,8 @@ def capture(binary, root, device, mode, music, active, t, prefetch, prepare_volu
                 pass
         if proc.poll() is None:
             raise RuntimeError("recording worker exceeded its four-hour processing deadline")
+        if proc.returncode == os.EX_IOERR:
+            raise RuntimeError("digital clipping in the recording input; a new take is required")
         if proc.returncode == os.EX_TEMPFAIL:
             raise RuntimeError("CoreAudio input samples were dropped or capture diagnostics were unavailable")
         if proc.poll() != 0:
@@ -1472,8 +1474,11 @@ class Playlist:
         for attempt in range(2):
             status = self.pipeline.wait(job["proc"], self.downloads.pump, job["deadline"])
             self.library.refresh(force=True)
-            if self.library.verify(ident, rebuild=status != os.EX_DATAERR):
+            if self.library.verify(ident, rebuild=status not in (os.EX_DATAERR, os.EX_IOERR)):
                 self.library.identify(ident, job["catalog"], recorded=True)
+                break
+            if status == os.EX_IOERR:
+                self.failed(ident, "digital clipping in the recording input; a new take is required")
                 break
             if status == os.EX_DATAERR:
                 self.failed(ident, "Transkun found no played notes in this recording")

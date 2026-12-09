@@ -161,7 +161,9 @@ def main():
             work_parent = Path(sys.argv[3]) / ".mcat-work"  # controller source, executable, output
             work_parent.mkdir(parents=True, exist_ok=True)
             # The playback settings span every controller retry under this Music lock.
-            os.environ["MCAT_SETTINGS_SESSION"] = uuid.uuid4().hex
+            # An explicitly continued settings session keeps checked handoffs from reopening Music preferences.
+            previous_session = os.environ.pop("MCAT_CONTINUE_SETTINGS_SESSION", "")
+            os.environ["MCAT_SETTINGS_SESSION"] = previous_session or uuid.uuid4().hex
             code = supervise([sys.executable, "-c", *sys.argv[1:]], lock.fileno(), work_parent=work_parent)
         finally:
             cleanup = 0
