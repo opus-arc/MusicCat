@@ -22,6 +22,28 @@ class PlaylistCLI(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn(expected, result.stderr)
 
+    def test_device_names_with_optional_avfoundation_uid(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ffmpeg = Path(directory) / "ffmpeg"
+            ffmpeg.write_text(
+                "#!/bin/sh\n"
+                "/bin/cat >&2 <<'DEVICES'\n"
+                "[AVFoundation indev @ 0x1] AVFoundation video devices:\n"
+                "[AVFoundation indev @ 0x1] [0] Camera  [uid:CameraUID]\n"
+                "[AVFoundation indev @ 0x1] AVFoundation audio devices:\n"
+                "[AVFoundation indev @ 0x1] [0] Apple Music Virtual Device  [uid:Loopback::A]\n"
+                "[AVFoundation indev @ 0x1] [1] My input [Left]\n"
+                "[AVFoundation indev @ 0x1] [2] Piano [Stage]  [uid:USB:2]\n"
+                "DEVICES\nexit 1\n"
+            )
+            ffmpeg.chmod(0o700)
+            env = dict(os.environ, HOME=directory, PATH=directory)
+            result = subprocess.run([BINARY, "--list-devices"], env=env, capture_output=True,
+                                    text=True, check=True, timeout=5)
+        self.assertEqual(result.stdout.splitlines(), [
+            "[0] Apple Music Virtual Device", "[1] My input [Left]", "[2] Piano [Stage]",
+        ])
+
     def test_recording_mode(self):
         midi = "MIDI-only mode requires transkun"
         archive = "required tool is not executable: sox"

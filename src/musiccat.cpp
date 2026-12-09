@@ -143,7 +143,10 @@ std::vector<std::string> audio_device_names() {
         if (marker == std::string::npos) continue;
         const auto name_begin = line.find("] ", marker + 3);
         if (name_begin == std::string::npos) continue;
-        const std::string name = trim(line.substr(name_begin + 2));
+        std::string name = trim(line.substr(name_begin + 2));
+        // FFmpeg may append the device UID after its display name.
+        const auto uid = name.rfind("  [uid:");
+        if (uid != std::string::npos && name.ends_with(']')) name.erase(uid);
         if (!name.empty()) devices.push_back(name);
     }
     return devices;
