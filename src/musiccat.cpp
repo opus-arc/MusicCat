@@ -1461,7 +1461,7 @@ std::optional<std::string> capture_clipping_issue(const std::filesystem::path& a
         if (!input.eof()) throw std::runtime_error("could not read the recording's SoX diagnostics");
     }
     // volumedetect rounds to 0.1 dB. Only its highest bin can contain a digital rail.
-    if (peak_db < -0.05) return std::nullopt;
+    if (!std::isfinite(peak_db) || peak_db < -0.05) return std::nullopt;
 
     // Inspect original channels at their native rate. Summing channels or resampling can hide rail plateaus.
     const auto* path = reinterpret_cast<const UInt8*>(audio.c_str());
@@ -1636,6 +1636,11 @@ void Processor::process(ProcessingJob job) {
         return;
     }
     const auto [mean_db, peak_db, sustained_silence] = audio_levels(job.raw_flac, leading_trim, target_duration);
+    if (auto issue = capture_clipping_issue(job.raw_flac, leading_trim, target_duration, peak_db)) {
+        reject(*issue);
+        if (!job.checkpoint.empty()) throw ClippedCapture(*issue);
+        return;
+    }
     if (!std::isfinite(peak_db) || peak_db < -70.0) {
         const std::string reason = "captured audio is silent or below -70 dBFS";
         reject(reason);
@@ -1644,11 +1649,6 @@ void Processor::process(ProcessingJob job) {
     }
     if (sustained_silence) {
         reject("near-silent interval covers at least 90% of the recording and 60 seconds");
-        return;
-    }
-    if (auto issue = capture_clipping_issue(job.raw_flac, leading_trim, target_duration, peak_db)) {
-        reject(*issue);
-        if (!job.checkpoint.empty()) throw ClippedCapture(*issue);
         return;
     }
     job.clipping_checked = true;
