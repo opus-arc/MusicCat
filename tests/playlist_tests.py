@@ -221,6 +221,73 @@ class PlaylistTests(unittest.TestCase):
         self.assertEqual(self.music.removed, ids)
         self.assertFalse(c.j["owned"])
 
+    def test_short_tracks_continue_behind_one_long_conversion_within_the_buffer(self):
+        ids = ["long", "short1", "short2", "short3", "short4", "last"]
+        controller = self.controller(ids, 4)
+        stages = controller.pipeline = StagedTakes(self.ledger)
+        overlap = []
+        def record(active, track):
+            ident = track["id"]
+            overlap.append((ident, stages.worker))
+            self.assertLess(len(stages.files), 4)
+            self.assertTrue(set(self.music.removed) <= self.ledger.done)
+            if ident == "short3":
+                self.assertFalse(self.music.removed)
+                journal = json.loads(controller.path.read_bytes())
+                self.assertEqual([j["id"] for j in journal["waitingCaptures"]], ["short1", "short2"])
+            stages.files.add(ident)
+        controller.record = record
+        controller.run()
+        self.assertEqual(overlap[:4], list(zip(ids[:4], [None, "long", "long", "long"])))
+        self.assertEqual(stages.conversions, ids)
+        self.assertEqual(self.music.removed, ids)
+        self.assertLessEqual(self.music.max_owned, 4)
+        self.assertFalse(stages.files or controller.j.get("waitingCaptures"))
+
+    def test_restart_recovers_waiting_captures_and_unjournaled_last_take_in_order(self):
+        ids = ["z", "q", "b", "a", "f"]
+        controller = self.controller(ids, 4)
+        stages = controller.pipeline = StagedTakes(self.ledger)
+        recordings = []
+        def record(active, track):
+            ident = track["id"]
+            recordings.append(ident)
+            stages.files.add(ident)
+            if ident == "a":
+                raise KeyboardInterrupt()
+        controller.record = record
+        with self.assertRaises(KeyboardInterrupt):
+            controller.run()
+        self.assertEqual(stages.files, set(ids[:4]))
+        self.assertFalse(self.music.removed)
+        stages.worker = None
+        resumed = self.controller(ids, 4)
+        resumed.pipeline, resumed.record = stages, record
+        resumed.run()
+        self.assertEqual(recordings, ids)
+        self.assertEqual(stages.conversions, ["z", *ids])
+        self.assertEqual(self.music.removed, ids)
+        self.assertFalse(stages.files or resumed.j.get("waitingCaptures"))
+
+    def test_catalog_duplicate_waits_for_the_matching_queued_take(self):
+        ids = ["a", "b", "duplicate", "c"]
+        controller = self.controller(ids, 4)
+        stages = controller.pipeline = StagedTakes(self.ledger)
+        recordings = []
+        def record(active, track):
+            recordings.append(track["id"])
+            stages.files.add(track["id"])
+        def identify(ident, store, *, recorded=False):
+            if not recorded and ident == "duplicate" and store == "same" and "b" in self.ledger.done:
+                self.ledger.done.add(ident)
+                return True
+            return False
+        controller.record, self.ledger.identify = record, identify
+        with patch.object(p, "catalog_song_id", side_effect=lambda t: "same" if t["id"] in ("b", "duplicate") else t["id"]):
+            controller.run()
+        self.assertEqual(recordings, ["a", "b", "c"])
+        self.assertEqual(self.music.removed, ids)
+
     def test_interrupted_overlap_resumes_both_checked_takes_without_playback(self):
         ids = ["a", "b", "c"]
         c = self.controller(ids)

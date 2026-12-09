@@ -119,6 +119,33 @@ class LongRunTests(unittest.TestCase):
         volume.restore()
         self.assertEqual(state, {"level": 0, "muted": False})
 
+    def test_clipped_retry_lowers_input_once_and_restores_the_original_volume(self):
+        state = {"level": 0, "muted": False}
+        writes = []
+        def music(action, **args):
+            if args.get("expected") == state:
+                writes.append(dict(args["target"]))
+                state.update(args["target"])
+            return state.copy()
+        receipt = self.root / "capture-volume.json"
+        volume = p.CaptureVolume(music, receipt)
+        volume.prepare()
+        controller = self.controller(["a"])
+        error = p.ClippedCapture()
+        error.playback_level = volume.last_audible
+        controller.failed("a", error)
+        controller.record_failure("a", "download did not finish")
+        level = controller.j["failures"]["a"]["retryCaptureLevel"]
+        self.assertEqual(level, 41)
+        volume.prepare(maximum=level)
+        volume.prepare(maximum=level)
+        volume.restore()
+        self.assertEqual([s["level"] for s in writes], [55, 41, 0])
+        state.update(level=34)
+        volume.prepare(maximum=level)
+        self.assertEqual(state["level"], 34)
+        self.assertFalse(receipt.exists())
+
     def test_idle_input_distinguishes_sustained_clipping_from_an_isolated_peak(self):
         quiet = struct.pack("<h", 80) * 1024
         clipped = struct.pack("<hh", 32767, -32768) * 512

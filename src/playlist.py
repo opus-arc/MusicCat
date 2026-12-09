@@ -834,6 +834,15 @@ def retry_interrupted_take(ident, record_take, prefetch):
     return record_take()
 
 
+CLIPPED_TAKE = "digital clipping in the recording input; a new take is required"
+
+
+class ClippedCapture(RuntimeError):
+    def __init__(self):
+        super().__init__(CLIPPED_TAKE)
+        self.playback_level = None
+
+
 class CaptureVolume:
     def __init__(self, music, receipt):
         self.music = music
@@ -841,18 +850,26 @@ class CaptureVolume:
         # Leave headroom before the virtual input is converted to integer PCM.
         self.last_audible = 55
 
-    def prepare(self, previous=None):
+    def prepare(self, previous=None, *, maximum=None):
         if previous is None:
             previous = self.music("captureVolume")
-        if previous["level"] > 0 and not previous["muted"]:
-            self.last_audible = previous["level"]
+        level = previous["level"] or self.last_audible
+        if maximum is not None:
+            level = min(level, maximum)
+        target = {"level": level, "muted": False}
+        if previous == target:
+            self.last_audible = level
             return
-        target = {"level": previous["level"] or self.last_audible, "muted": False}
-        atomic_json(self.receipt, {"previous": previous, "target": target})
+        baseline = previous
+        if self.receipt.exists():
+            saved = json.loads(self.receipt.read_bytes())
+            if saved["target"] == previous:
+                baseline = saved["previous"]
+        atomic_json(self.receipt, {"previous": baseline, "target": target})
         if self.music("captureVolume", expected=previous, target=target) != target:
             raise MusicTimeout("Music capture volume changed before playback")
         self.last_audible = target["level"]
-        print(f"Recovered Music capture volume at {self.last_audible} before playback.", flush=True)
+        print(f"Set Music capture volume to {self.last_audible} before playback.", flush=True)
 
     def restore(self):
         if self.receipt.exists():
@@ -987,7 +1004,7 @@ def capture(binary, root, device, mode, music, active, t, prefetch, prepare_volu
         if proc.poll() is None:
             raise RuntimeError("recording worker exceeded its four-hour processing deadline")
         if proc.returncode == os.EX_IOERR:
-            raise RuntimeError("digital clipping in the recording input; a new take is required")
+            raise ClippedCapture()
         if proc.returncode == os.EX_TEMPFAIL:
             raise RuntimeError("CoreAudio input samples were dropped or capture diagnostics were unavailable")
         if proc.poll() != 0:
@@ -1304,6 +1321,7 @@ class Playlist:
         self.batch = batch
         self.pipeline = pipeline
         self.processing = None
+        self.waiting_captures = deque()
         self.late_retries = []
         self.root = root
         self.path = root / ".mcat-queues" / (source["pid"] + "-" + mode + ".json")
@@ -1397,6 +1415,13 @@ class Playlist:
     def record_failure(self, ident, reason, **details):
         message = str(reason)
         previous = self.j["failures"].get(ident, {})
+        if isinstance(reason, ClippedCapture) and reason.playback_level:
+            level = reason.playback_level
+            details["retryCaptureLevel"] = min(level, max(25, level * 3 // 4))
+        elif "retryCaptureLevel" in previous:
+            details["retryCaptureLevel"] = previous["retryCaptureLevel"]
+        elif CLIPPED_TAKE in (message, previous.get("reason")):
+            details["retryCaptureLevel"] = 40
         if transient_network_rejection(message):
             details["networkRetryAt"] = previous.get("networkRetryAt", time.time() + NETWORK_RETRY_DELAY)
         elif "networkRetryAt" in previous and (previous["networkRetryAt"] is None or previous.get("reason") == message):
@@ -1416,10 +1441,11 @@ class Playlist:
         mib = 1024 * 1024
         rate = 512 * 1024 if self.j["mode"] == "m" else 896 * 1024
         needed = 256 * mib + int((track["seconds"] + 30) * rate)
-        if drain and self.processing:
-            other = self.processing["seconds"]
-            if shutil.disk_usage(self.root).free < needed + int((other + 30) * rate):
-                self.finish_processing()
+        while drain and self.processing:
+            largest = max(job["seconds"] for job in self.conversion_jobs())
+            if shutil.disk_usage(self.root).free >= needed + int((largest + 30) * rate):
+                break
+            self.finish_processing()
         waiting = False
         while shutil.disk_usage(self.root).free < needed:
             controller_status.send()
@@ -1460,6 +1486,31 @@ class Playlist:
             self.failed(ident, "required recording artifacts missing or damaged")
         self.save()
 
+    def conversion_jobs(self):
+        if self.processing:
+            yield self.processing
+        yield from self.waiting_captures
+
+    def wait_for_conversion(self, key, value):
+        while any(job[key] == value for job in self.conversion_jobs()):
+            self.finish_processing()
+
+    def save_waiting_captures(self):
+        if self.waiting_captures:
+            self.j["waitingCaptures"] = [{k: job[k] for k in ("id", "catalog", "seconds")}
+                                         for job in self.waiting_captures]
+        else:
+            self.j.pop("waitingCaptures", None)
+
+    def queue_capture(self, ident, store, seconds, active):
+        if self.processing is None:
+            self.start_processing(ident, store, seconds, active)
+            return
+        self.waiting_captures.append(dict(id=ident, catalog=store, seconds=seconds, active=active))
+        self.save_waiting_captures()
+        self.save()
+        print(f"Checked capture waiting for offline processing: {ident} ({len(self.waiting_captures)} queued)", flush=True)
+
     def start_processing(self, ident, store, seconds, active):
         self.j["processing"] = {"id": ident, "catalog": store, "seconds": seconds}
         self.save()
@@ -1473,13 +1524,16 @@ class Playlist:
             return
         ident = job["id"]
         for attempt in range(2):
+            if job["proc"].poll() is None:
+                print(f"Offline conversion in progress: {ident} ({len(self.waiting_captures)} checked takes queued)",
+                      flush=True)
             status = self.pipeline.wait(job["proc"], self.downloads.pump, job["deadline"])
             self.library.refresh(force=True)
             if self.library.verify(ident, rebuild=status not in (os.EX_DATAERR, os.EX_IOERR)):
                 self.library.identify(ident, job["catalog"], recorded=True)
                 break
             if status == os.EX_IOERR:
-                self.failed(ident, "digital clipping in the recording input; a new take is required")
+                self.failed(ident, ClippedCapture())
                 break
             if status == os.EX_DATAERR:
                 self.failed(ident, "Transkun found no played notes in this recording")
@@ -1501,8 +1555,15 @@ class Playlist:
         self.pipeline.discard(ident)
         self.processing = None
         self.j.pop("processing", None)
-        self.save()
-        if job["active"] is not None and self.j.get("retiring"):
+        if self.waiting_captures:
+            following = self.waiting_captures.popleft()
+            self.save_waiting_captures()
+            self.start_processing(following["id"], following["catalog"], following["seconds"], following["active"])
+        else:
+            self.save()
+        old = self.j.get("retiring")
+        if (job["active"] is not None and old
+                and not any(v["active"]["token"] == old["token"] for v in self.conversion_jobs())):
             try:
                 self.finish_retiring()
             except (RuntimeError, subprocess.SubprocessError) as error:
@@ -1527,17 +1588,27 @@ class Playlist:
         if not self.pipeline:
             return
         saved = self.j.get("processing") or {}
-        for ident in self.pipeline.queued():
+        checked = set(self.pipeline.queued())
+        hints = {job["id"]: job for job in self.j.get("waitingCaptures", [])}
+        if saved.get("id"):
+            hints[saved["id"]] = saved
+        # A worker can checkpoint audio just before the controller journals the handoff.
+        order = dict.fromkeys([saved.get("id"), *hints, *(self.j.get("retiring") or {}).get("order", []),
+                               *(self.j.get("active") or {}).get("order", []), *sorted(checked)])
+        for ident in order:
+            if ident not in checked:
+                continue
             self.library.refresh(force=True)
             if self.library.verify(ident, rebuild=True):
                 self.pipeline.discard(ident)
                 continue
             print(f"Resuming verified audio without playback: {ident}", flush=True)
-            hint = saved if saved.get("id") == ident else {}
+            hint = hints.get(ident, {})
             seconds = self.pipeline.prepare_resume(ident)
             self.start_processing(ident, hint.get("catalog"), seconds, None)
             self.finish_processing()
         self.j.pop("processing", None)
+        self.j.pop("waitingCaptures", None)
         old = self.j.get("retiring")
         if old:
             if old.get("sourceOnly") or self.music("members", **old) == old["order"]:
@@ -1653,14 +1724,14 @@ class Playlist:
                     or window.job is not None and window.job[0] == ident)
         # A deferred ID may recur while its checked audio is still converting.
         # take() can request it on demand if that conversion fails.
-        converting = self.processing["id"] if self.processing else None
+        converting = {job["id"] for job in self.conversion_jobs()}
         window.set_plan([i for i in batch_ids + ahead if i not in self.library.local_errors
-                         and (unresolved(i) or (i != converting and not self.library.verify(i)))])
+                         and (unresolved(i) or (i not in converting and not self.library.verify(i)))])
         deferred = []
         for ident in batch_ids:
-            if self.processing and (self.processing["proc"].poll() is not None or self.batch == 1
-                                    or self.processing["id"] == ident):
+            while self.processing and self.processing["proc"].poll() is not None:
                 self.finish_processing()
+            self.wait_for_conversion("id", ident)
             valid = self.library.verify(ident, rebuild=True)
             cleanup_pending = ident in self.j["owned"]
             if not valid and ident in self.library.local_errors:
@@ -1670,7 +1741,7 @@ class Playlist:
             if not valid or unresolved(ident):
                 try:
                     track = window.take(ident)
-                    if track is None and self.processing:
+                    while track is None and self.processing:
                         self.finish_processing()
                         track = window.take(ident)
                     if track is None:  # A failed or unconfirmed transfer still occupies the last slot.
@@ -1678,13 +1749,15 @@ class Playlist:
                         window.retire(ident)
                         continue
                     store = catalog_song_id(track)
-                    if self.processing and store and store == self.processing["catalog"]:
-                        self.finish_processing()
+                    if store:
+                        self.wait_for_conversion("catalog", store)
                     if not self.library.verify(ident):
                         if self.library.identify(ident, store):
                             print(f"Reused catalog recording {store}: {ident}", flush=True)
                         else:
                             if not self.pipeline or not self.pipeline.ready(ident):
+                                if self.processing and 1 + len(self.waiting_captures) >= self.batch:
+                                    self.finish_processing()
                                 self.wait_for_space(track)
                                 if active.get("sourceOnly"):
                                     active["playbackID"] = ident
@@ -1693,11 +1766,8 @@ class Playlist:
                                 if active.pop("playbackID", None):
                                     self.save()
                             if self.pipeline and self.pipeline.ready(ident):
-                                # Music is stopped at the boundary. Release the previous verified
-                                # download here, then run this take alongside the following capture.
                                 window.retire(ident)
-                                self.finish_processing()
-                                self.start_processing(ident, store, track["seconds"], active)
+                                self.queue_capture(ident, store, track["seconds"], active)
                                 continue
                             self.library.refresh(force=True)
                             self.library.identify(ident, store, recorded=True)
@@ -1710,12 +1780,16 @@ class Playlist:
             self.settle_track(ident, active, not valid or cleanup_pending)
             window.retire(ident)
 
-        if self.processing and self.processing["active"] == active and ahead:
+        # Keep the preceding buffer available for cleanup until its last MIDI verifies.
+        while self.processing and self.j.get("retiring"):
+            self.finish_processing()
+        if self.processing and ahead:
             self.j["retiring"] = dict(active, deferred=deferred)
             self.j["active"] = None
             self.save()
         else:
-            self.finish_processing()
+            while self.processing:
+                self.finish_processing()
             self.audit_batch([i for i in batch_ids if i not in deferred])
             self.dispose_list()
         return deferred
@@ -1804,7 +1878,8 @@ class Playlist:
         promoted = set()
         while pending or resume_batch:
             free = self.batch - len(self.j["owned"])
-            if not resume_batch and self.processing and free <= 0 and not any(i in self.j["owned"] for i in pending):
+            while (not resume_batch and self.processing and free <= 0 and pending
+                   and pending[0] not in self.j["owned"]):
                 self.finish_processing()
                 free = self.batch - len(self.j["owned"])
             reuse = None
@@ -1846,7 +1921,8 @@ class Playlist:
             self.late_retries.clear()
             self.j["pending"] = list(pending)
             self.save()
-        self.finish_processing()
+        while self.processing:
+            self.finish_processing()
 
 
 def restore_autoplay(music, path):
@@ -1980,11 +2056,19 @@ def main(argv):
     volume = CaptureVolume(music, lockdir / "capture-volume.json")
 
     def record(active, track):
+        prior = controller.j["failures"].get(track["id"], {})
+        ceiling = prior.get("retryCaptureLevel", 40 if prior.get("reason") == CLIPPED_TAKE else None)
+        def prepare_volume(previous=None):
+            volume.prepare(previous, maximum=ceiling)
         def take():
             wait_for_idle_input(device, music, controller.downloads.pump)
             return capture(binary, root, device, mode, music, active, track,
-                           controller.downloads.pump, volume.prepare, source["pid"])
-        return retry_interrupted_take(track["id"], take, controller.downloads.pump)
+                           controller.downloads.pump, prepare_volume, source["pid"])
+        try:
+            return retry_interrupted_take(track["id"], take, controller.downloads.pump)
+        except ClippedCapture as error:
+            error.playback_level = volume.last_audible
+            raise
 
     controller = Playlist(
         root, source, mode, int(batch), music, library, record, CheckedCaptures(root, source["pid"], mode, binary),

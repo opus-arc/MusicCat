@@ -53,8 +53,10 @@ the temporary Music playlists recorded in that run's journal after finishing the
 
 Checked audio is temporary and lives under
 `<output>/.mcat-queues/<playlist ID>-<mode>.captures/`. Rerunning the same
-command processes these takes before resuming playback. If conversion falls
-behind, one newly completed take can wait for the worker. A one-track buffer
+command processes these takes in queue order before resuming playback. While
+one long take is being transcribed, subsequent recordings can queue on disk
+up to the configured buffer size, including the take being transcribed.
+Recording waits when those slots fill or when the disk needs space for conversion. A one-track buffer
 processes each take before starting the next recording. MIDI-only mode keeps
 the MIDI, available cover and album metadata in the library.
 
@@ -165,7 +167,9 @@ When a managed playlist needs recording, mcat acknowledges Music's minimum-volum
 startup notice before accessing playback settings. It checks Music's own volume
 after arming the capture device. If Music is muted or its volume is zero, mcat restores the last audible
 level seen by the controller. It uses 55/100 when a run starts at zero to leave
-headroom at the recording input. If Music
+headroom at the recording input. A take rejected for digital clipping gets a fresh
+recording at a lower Music volume on retry. The run keeps that headroom for
+subsequent tracks and still applies the full audio check to every recording. If Music
 is silenced, paused, or stopped early during managed playback, mcat discards
 that take and retries the same track from the beginning once before deferring
 it to the playlist queue. After an early pause or stop, downloads continue through
