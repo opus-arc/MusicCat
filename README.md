@@ -167,7 +167,10 @@ for a fresh take. Older staged audio receives the same check when processing res
 When a managed playlist needs recording, mcat acknowledges Music's minimum-volume
 startup notice before accessing playback settings. It checks Music's own volume
 after arming the capture device. If Music is muted or its volume is zero, mcat restores the last audible
-level seen by the controller. It uses 55/100 when a run starts at zero to leave
+level seen by the controller. After clipping, the playlist journal also saves the
+lower retry level for recovery from zero after a restart. A positive playback
+level selected separately takes precedence during ordinary capture. A playlist
+without a saved level uses 55/100 when it starts at zero to leave
 headroom at the recording input. When the recorder reports digital clipping, it can
 retry the track immediately at a lower Music volume. A second rejection defers
 the track for a fresh take later. The run keeps that headroom for
@@ -178,6 +181,11 @@ it to the playlist queue. After an early pause or stop, downloads continue throu
 a five-second wait before the retry so a burst of accessory pause commands can pass.
 At exit it restores the setting it temporarily changed if
 the active setting still matches its override. System output volume is independent.
+
+A take below the silence threshold stays pending with its measured failure reason.
+Fresh work takes priority over replaying that download after a restart. If Music
+loses the selection or closes the Song menu before a download removal, mcat waits
+and checks the exact track, local file and verified output again before retrying.
 To keep Music off the speakers during Loopback capture, enable **Mute when
 capturing** on the Music source. The audio quality check also rejects a continuous
 near-silent interval below −85 dB that spans at least 60 seconds and 90% of a

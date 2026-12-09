@@ -52,14 +52,15 @@ function run(argv) {
             source: pid, order: options.order || [id]})]); }
         catch (cause) { error = cause; }
         if (JSON.stringify(clicks) !== JSON.stringify(expectedClicks) || Boolean(error) !== expectError ||
+            (options.beforeCommand !== undefined && String(error).includes("MCAT_CLEANUP_FOCUS:") !== options.beforeCommand) ||
             (options.existing && (activations || !String(error).includes("MCAT_CLEANUP_DIALOG:"))))
             throw Error(label + " clicks=" + JSON.stringify(clicks) + " error=" + error);
     }
     check("subscription file dialog", {delay: 3}, [command, "删除文件"], false);
     check("source playlist download", {sourceOnly: true, delay: 3}, [command, "删除文件"], false);
     check("selection settles after reveal", {sourceOnly: true, delayedSelection: 2, noDialog: true}, [command], false);
-    check("selection remains unavailable", {sourceOnly: true, delayedSelection: 100}, [], true);
-    check("selection changes while Song menu is open", {sourceOnly: true, changedWhileMenuOpen: true}, [], true);
+    check("selection remains unavailable", {sourceOnly: true, delayedSelection: 100, beforeCommand: true}, [], true);
+    check("selection changes while Song menu is open", {sourceOnly: true, changedWhileMenuOpen: true, beforeCommand: true}, [], true);
     check("different source selection", {sourceOnly: true, view: "AAAAAAAAAAAAAAAA"}, [], true);
     check("track outside local buffer", {sourceOnly: true, order: []}, [], true);
     check("download sheet", {sheet: true, buttons: [command, "取消"]}, [command, command], false);
@@ -67,7 +68,7 @@ function run(argv) {
     check("no confirmation", {noDialog: true}, [command], false);
     check("pre-existing confirmation", {existing: true}, [], true);
     check("unavailable menu action", {disabled: command}, [], true);
-    check("selection changed", {selectionChanged: true}, [command], true);
+    check("selection changed", {selectionChanged: true, beforeCommand: false}, [command], true);
     check("imported original", {cloud: "uploaded"}, [command], true);
     check("unprotected file", {path: "/test/piano.aiff"}, [command], true);
     check("library deletion", {title: "从资料库删除？", buttons: ["取消", "删除文件"]}, [command], true);

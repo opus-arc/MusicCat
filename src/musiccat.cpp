@@ -1637,7 +1637,9 @@ void Processor::process(ProcessingJob job) {
     }
     const auto [mean_db, peak_db, sustained_silence] = audio_levels(job.raw_flac, leading_trim, target_duration);
     if (!std::isfinite(peak_db) || peak_db < -70.0) {
-        reject("captured audio is silent or below -70 dBFS");
+        const std::string reason = "captured audio is silent or below -70 dBFS";
+        reject(reason);
+        if (!job.checkpoint.empty()) throw SilentCapture(reason);
         return;
     }
     if (sustained_silence) {

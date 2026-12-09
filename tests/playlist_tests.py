@@ -405,6 +405,22 @@ class PlaylistTests(unittest.TestCase):
         self.assertEqual(recorded, [("a", None), ("a", 41), ("b", None), ("a", 30)])
         self.assertEqual(self.music.removed, ["b", "a"])
 
+    def test_silent_download_retries_after_fresh_recordings_on_resume(self):
+        ids = ["a", "b", "c", "d"]
+        first = self.controller(ids)
+        self.music("download", ids=["a"])
+        path = self.music.paths["a"]
+        first.j["owned"]["a"] = {"path": str(path), "fileIdentity": first.file_identity(path)}
+        first.j["failures"]["a"] = {"reason": p.SILENT_TAKE}
+        first.j["pending"] = ids.copy()
+        first.j["active"] = {"sourceOnly": True, "pid": first.j["source"], "order": ["a", "b"],
+                             "token": "a" * 32, "playbackID": "a"}
+        first.save()
+        resumed = self.controller(ids)
+        resumed.run()
+        self.assertEqual(self.ledger.calls, ["b", "c", "d", "a"])
+        self.assertFalse(resumed.j["failures"])
+
     def check_bad_take_retried(self, exit_code):
         ids = ["a", "b", "c"]
         c = self.controller(ids)
@@ -972,6 +988,40 @@ class PlaylistTests(unittest.TestCase):
         self.assertEqual(self.music.removed, ["a"])
         self.assertEqual(self.ledger.calls, ["a"])
         self.assertFalse(controller.j["owned"])
+
+    def test_focus_loss_before_cleanup_rechecks_the_download(self):
+        controller = self.controller(["a"], 1)
+        attempts = []
+        def music(action, **args):
+            if action == "evict":
+                attempts.append(args["id"])
+                if len(attempts) <= 2:
+                    raise p.MusicCleanupFocusChanged("Song menu dismissed")
+            return self.music(action, **args)
+        controller.music = music
+        controller.run()
+        self.assertEqual(attempts, ["a"] * 3)
+        self.assertEqual(self.music.removed, ["a"])
+        self.assertEqual(self.ledger.calls, ["a"])
+        self.assertFalse(controller.j["failures"])
+
+    def test_focus_retry_preserves_a_replaced_download(self):
+        controller = self.controller(["a"], 1)
+        attempts = []
+        def music(action, **args):
+            if action == "evict":
+                attempts.append(args["id"])
+                new_file = self.root / "replacement"
+                new_file.write_bytes(b"independently replaced")
+                new_file.replace(args["path"])
+                raise p.MusicCleanupFocusChanged("selection changed")
+            return self.music(action, **args)
+        controller.music = music
+        with self.assertRaisesRegex(RuntimeError, "file was replaced"):
+            controller.run()
+        self.assertEqual(attempts, ["a"])
+        self.assertEqual(self.music.paths["a"].read_bytes(), b"independently replaced")
+        self.assertIn("a", controller.j["owned"])
 
     def test_cleanup_dialog_interruption_and_changed_recording(self):
         controller = self.controller(["a"], 1)

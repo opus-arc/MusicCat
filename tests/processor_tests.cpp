@@ -292,6 +292,29 @@ void test_checked_capture(const std::filesystem::path& root, const std::filesyst
 }
 
 
+void test_silent_managed_capture(const std::filesystem::path& root, musiccat::Logger& logger) {
+    namespace fs = std::filesystem;
+    musiccat::Config config{root / "silent-output", "unused", musiccat::RecordingMode::midi_only};
+    const auto work = config.output / ".mcat-work" / "take-1";
+    fs::create_directories(work);
+    musiccat::ProcessingJob job;
+    job.metadata.id = "1122334455667788";
+    job.metadata.title = "Short silent recording";
+    job.metadata.duration_seconds = 1.28;
+    job.checkpoint = config.output / ".mcat-queues" / "checked" / job.metadata.id;
+    job.raw_flac = work / "1.flac";
+    job.candidate_complete = true;
+    job.leading_trim_seconds = 0;
+    require(std::system(("ffmpeg -v error -y -f lavfi -i anullsrc=r=48000:cl=stereo -t 1.40 -c:a flac " +
+                         quote(job.raw_flac)).c_str()) == 0, "encode a short silent input");
+    const auto checkpoint = job.checkpoint;
+    musiccat::Processor processor(config, logger);
+    processor.enqueue(std::move(job));
+    bool silent = false;
+    try { processor.finish(); } catch (const musiccat::SilentCapture&) { silent = true; }
+    require(silent && !fs::exists(checkpoint), "preserve the silence rejection before a managed checkpoint");
+}
+
 void test_clipping(const std::filesystem::path& root, musiccat::Logger& logger) {
     namespace fs = std::filesystem;
     const auto pcm = root / "clip-fixture.pcm", audio = root / "clip-fixture.flac";
@@ -388,6 +411,7 @@ int main() {
             "generate a synthetic capture with head and tail padding");
 
     musiccat::Logger logger(root / "test.log");
+    test_silent_managed_capture(root, logger);
     test_clipping(root, logger);
     musiccat::Config config{root / "output", "unused"};
     const auto seeded_album = config.output / "Mcat Library" / "Synthetic Album";

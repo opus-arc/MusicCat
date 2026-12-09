@@ -266,6 +266,9 @@ int main(int argc, char* argv[]) {
     } catch (const musiccat::ClippedCapture& error) {
         std::cerr << "mcat: rejected capture: " << error.what() << '\n';
         return EX_IOERR;
+    } catch (const musiccat::SilentCapture& error) {
+        std::cerr << "mcat: rejected capture: " << error.what() << '\n';
+        return EX_NOINPUT;
     } catch (const std::exception& error) {
         std::cerr << "mcat: " << error.what() << '\n';
         return EXIT_FAILURE;

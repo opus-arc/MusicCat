@@ -404,9 +404,12 @@ function run(argv) {
             return selection.length === 1 && selection[0].persistentID() === args.id &&
                 selection[0].location().toString() === args.path && music.browserWindows[0].view.persistentID() === selectedListID;
         }
+        let requested = false;
         function checkSelection() {
-            if (!app.frontmost() || !targetSelected())
-                throw Error("Music did not select exactly the requested buffer track");
+            if (!app.frontmost() || !targetSelected()) {
+                const prefix = requested ? "" : "MCAT_CLEANUP_FOCUS: ";
+                throw Error(prefix + "Music did not select exactly the requested buffer track");
+            }
         }
         function revealTrack() {
             checkDialogs();
@@ -433,9 +436,8 @@ function run(argv) {
         const bar = bars[0];
         function checkMenu() {
             if (!app.frontmost() || !bar.selected())
-                throw Error("Music Song menu changed before removing the download");
+                throw Error("MCAT_CLEANUP_FOCUS: Music Song menu changed before removing the download");
         }
-        let requested = false;
         for (let attempt = 0; attempt < 3 && !requested; ++attempt) {
             if (attempt) revealTrack();
             delay(0.2);

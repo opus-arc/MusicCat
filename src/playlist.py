@@ -711,6 +711,10 @@ class MusicCleanupBlocked(RuntimeError):
     """An open Music dialog must clear before download removal can continue."""
 
 
+class MusicCleanupFocusChanged(RuntimeError):
+    """The selection or Song menu changed before the removal command was sent."""
+
+
 class ControllerRestart(Exception):
     """A recording process needs its entire private session retired before retry."""
 
@@ -742,6 +746,8 @@ class Music:
                     raise MusicSettingsBusy(result.stderr.split("MCAT_SETTINGS_BUSY: ", 1)[1].strip())
                 if action == "evict" and "MCAT_CLEANUP_DIALOG: " in result.stderr:
                     raise MusicCleanupBlocked(result.stderr.split("MCAT_CLEANUP_DIALOG: ", 1)[1].strip())
+                if action == "evict" and "MCAT_CLEANUP_FOCUS: " in result.stderr:
+                    raise MusicCleanupFocusChanged(result.stderr.split("MCAT_CLEANUP_FOCUS: ", 1)[1].strip())
                 if not music_session_unavailable(result.stderr) and not re.search(r"(?<!\d)-1712(?!\d)", result.stderr):
                     raise RuntimeError(result.stderr.strip() or "Music automation failed")
                 failure = result.stderr.strip()
@@ -835,6 +841,7 @@ def retry_interrupted_take(ident, record_take, prefetch):
 
 
 CLIPPED_TAKE = "digital clipping in the recording input; a new take is required"
+SILENT_TAKE = "captured audio is silent or below -70 dBFS"
 
 
 class ClippedCapture(RuntimeError):
@@ -844,11 +851,11 @@ class ClippedCapture(RuntimeError):
 
 
 class CaptureVolume:
-    def __init__(self, music, receipt):
+    def __init__(self, music, receipt, fallback=55):
         self.music = music
         self.receipt = receipt
         # Leave headroom before the virtual input is converted to integer PCM.
-        self.last_audible = 55
+        self.last_audible = fallback if type(fallback) is int and 1 <= fallback <= 100 else 55
 
     def prepare(self, previous=None, *, maximum=None):
         if previous is None:
@@ -1007,12 +1014,14 @@ def capture(binary, root, device, mode, music, active, t, prefetch, prepare_volu
             raise ClippedCapture()
         if proc.returncode == os.EX_TEMPFAIL:
             raise RuntimeError("CoreAudio input samples were dropped or capture diagnostics were unavailable")
-        if proc.poll() != 0:
+        if proc.returncode not in (0, os.EX_NOINPUT):
             raise RuntimeError("recording worker failed")
         if boundary == b"M":
             raise PlaybackInterrupted("Music muted")
         if boundary == b"I":
             raise PlaybackPaused("Music paused or stopped early")
+        if proc.returncode == os.EX_NOINPUT:
+            raise RuntimeError(SILENT_TAKE)
     finally:
         os.close(read_fd)
         try:
@@ -1429,6 +1438,7 @@ class Playlist:
         if isinstance(reason, ClippedCapture) and reason.playback_level:
             level = reason.playback_level
             details["retryCaptureLevel"] = max(1, level * 3 // 4)
+            self.j["captureFallbackLevel"] = details["retryCaptureLevel"]
         elif "retryCaptureLevel" in previous:
             details["retryCaptureLevel"] = previous["retryCaptureLevel"]
         elif CLIPPED_TAKE in (message, previous.get("reason")):
@@ -1446,6 +1456,9 @@ class Playlist:
         self.last_error[ident] = str(reason)
         self.record_failure(ident, reason, attemptsThisRun=self.tries[ident])
         print(f"Retry at end: {ident}: {reason}", file=sys.stderr, flush=True)
+
+    def silent_retry(self, ident):
+        return self.j["failures"].get(ident, {}).get("reason") == SILENT_TAKE
 
     def wait_for_space(self, track, *, drain=True):
         # Budget for simultaneous capture, the stereo transcription WAV and archive encodes.
@@ -1685,6 +1698,7 @@ class Playlist:
         if owned is None:
             return
         original = owned.get("path")
+        focus_delay = 1
         while True:
             status = self.music("status", id=ident, **active)
             if status["kind"] in ("sharedTrack", "URLTrack", "urlTrack") and not status["path"]:
@@ -1710,6 +1724,15 @@ class Playlist:
                 raise RuntimeError("Pause or stop Music before resuming download cleanup")
             try:
                 self.music("evict", **active, id=ident, path=original)
+            except MusicCleanupFocusChanged as error:
+                if focus_delay == 1:
+                    self.j["failures"][ident] = {"stage": "waitingForSelection", "reason": str(error)}
+                    self.save()
+                    print(f"{ident}: Music selection changed before cleanup; rechecking the download.", flush=True)
+                controller_status.send()
+                time.sleep(focus_delay)
+                focus_delay = min(60, focus_delay * 2)
+                continue
             except MusicCleanupBlocked as error:
                 reason = str(error)
                 self.j["failures"][ident] = {"stage": "waitingForMusicDialog", "reason": reason}
@@ -1878,6 +1901,21 @@ class Playlist:
             raise RuntimeError(
                 "Pause or stop the current Music playback before starting a managed playlist"
             )
+        # A held download is normally a good early retry. A measured silent take
+        # should keep its place at the end across controller and supervisor restarts.
+        silent = {i for i in pending if self.silent_retry(i) and not self.library.verify(i)}
+        silent.difference_update(job["id"] for job in self.conversion_jobs())
+        if silent and len(silent) < len(pending):
+            pending = deque(sorted(pending, key=silent.__contains__))
+            if resume_batch and active.get("sourceOnly") and silent.intersection(resume_batch):
+                resume_batch = [i for i in resume_batch if i not in silent]
+                active["order"] = resume_batch
+                if active.get("playbackID") in silent:
+                    active.pop("playbackID")
+                if not resume_batch:
+                    self.j["active"] = None
+                self.j["pending"] = list(pending)
+                self.save()
         with quality_scope(bool(pending)):
             self.process_batches(pending, resume_batch)
         missing = [i for i in self.ids if not self.library.verify(i)]
@@ -1936,7 +1974,8 @@ class Playlist:
                 reuse = self.j["active"]
             elif free <= 0:
                 # Finish already-held downloads before admitting another batch.
-                ids = [i for i in pending if i in self.j["owned"]][: self.batch]
+                held = [i for i in pending if i in self.j["owned"]]
+                ids = ([i for i in held if not self.silent_retry(i)] or held)[: self.batch]
                 if not ids:
                     break
                 for i in ids:
@@ -1948,7 +1987,8 @@ class Playlist:
                     # A failed take can otherwise monopolize the lookahead slot for an entire playlist.
                     for i, claim in self.j["owned"].items():
                         if (i in pending and i not in ids and i not in promoted and claim.get("path")
-                                and i in self.j["failures"] and self.tries.get(i, 0) < 2):
+                                and i in self.j["failures"] and not self.silent_retry(i)
+                                and self.tries.get(i, 0) < 2):
                             ids.append(i)
                             promoted.add(i)
                             break
@@ -2100,7 +2140,6 @@ def main(argv):
         raise MusicSessionUnavailable("waiting for this user's macOS desktop session")
     source = music("source", name=name)
     library = Library(root, mode, requirements(mode))
-    volume = CaptureVolume(music, lockdir / "capture-volume.json")
 
     def record(active, track):
         prior = controller.j["failures"].get(track["id"], {})
@@ -2120,6 +2159,7 @@ def main(argv):
     controller = Playlist(
         root, source, mode, int(batch), music, library, record, CheckedCaptures(root, source["pid"], mode, binary),
     )
+    volume = CaptureVolume(music, lockdir / "capture-volume.json", controller.j.get("captureFallbackLevel", 55))
 
     @contextmanager
     def playback_settings(needed):

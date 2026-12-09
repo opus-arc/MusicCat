@@ -141,10 +141,17 @@ class LongRunTests(unittest.TestCase):
         quieter.playback_level = 25
         controller.failed("a", quieter)
         self.assertEqual(controller.j["failures"]["a"]["retryCaptureLevel"], 18)
+        controller.save()
+        saved_level = self.controller(["a"]).j["captureFallbackLevel"]
+        self.assertEqual(saved_level, 18)
+        recovered = p.CaptureVolume(music, receipt, saved_level)
         volume.prepare(maximum=level)
         volume.prepare(maximum=level)
         volume.restore()
         self.assertEqual([s["level"] for s in writes], [55, 41, 0])
+        recovered.prepare()
+        self.assertEqual(state["level"], 18)
+        recovered.restore()
         state.update(level=34)
         volume.prepare(maximum=level)
         self.assertEqual(state["level"], 34)
