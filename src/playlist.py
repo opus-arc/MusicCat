@@ -1106,10 +1106,21 @@ class CheckedCaptures:
         for name in ("1.transkun.wav", "1.transkun.mid", "1.metadata.flac", "1.metadata.m4a", "1.midiscribe.musicxml"):
             (directory / name).unlink(missing_ok=True)
         try:
-            seconds = json.loads((directory / "capture.json").read_bytes())["seconds"]
-            return seconds if isinstance(seconds, (int, float)) and 0 < seconds < float("inf") else 0
+            manifest = json.loads((directory / "capture.json").read_bytes())
+            seconds = manifest["seconds"]
         except (ValueError, KeyError, TypeError):
-            return 0  # The worker checks the manifest and checksum before it can publish.
+            return 0, None  # The worker checks the manifest and checksum before it can publish.
+        seconds = seconds if isinstance(seconds, (int, float)) and 0 < seconds < float("inf") else 0
+        tags = manifest.get("metadata")
+        if isinstance(tags, dict) and tags.get("id") == ident:
+            try:
+                details = json.loads(tags["catalogDetails"])
+                store = str(details["trackId"])
+                if re.fullmatch(r"[1-9][0-9]*", store):
+                    return seconds, store
+            except (ValueError, KeyError, TypeError):
+                pass  # Older and user-imported recordings may have no catalog metadata.
+        return seconds, None
 
     def discard(self, ident):
         if self.ready(ident):
@@ -1626,11 +1637,12 @@ class Playlist:
                 continue
             print(f"Resuming verified audio without playback: {ident}", flush=True)
             hint = hints.get(ident, {})
-            seconds = self.pipeline.prepare_resume(ident)
+            seconds, captured_store = self.pipeline.prepare_resume(ident)
+            store = hint.get("catalog") or captured_store
             if overlap:
-                recovered.append(dict(id=ident, catalog=hint.get("catalog"), seconds=seconds, active=active))
+                recovered.append(dict(id=ident, catalog=store, seconds=seconds, active=active))
             else:
-                self.start_processing(ident, hint.get("catalog"), seconds, None)
+                self.start_processing(ident, store, seconds, None)
                 self.finish_processing()
         if recovered:
             first, *rest = recovered

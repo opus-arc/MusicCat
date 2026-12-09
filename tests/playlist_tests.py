@@ -119,7 +119,7 @@ class StagedTakes:
         return sorted(self.files)
 
     def prepare_resume(self, ident):
-        return 12
+        return 12, None
 
     def start(self, ident):
         assert self.worker is None and ident in self.files
@@ -291,6 +291,35 @@ class PlaylistTests(unittest.TestCase):
         self.assertEqual(captures, [("next", "long"), ("last", "long")])
         self.assertEqual(stages.conversions, ids)
         self.assertEqual(self.music.removed, ids)
+
+    def test_unjournaled_capture_uses_its_manifest_catalog_id_before_recording_an_alias(self):
+        ident = "0123456789ABCDEF"
+        ids = [ident, "alias", "next"]
+        controller = self.controller(ids, 3)
+        stages = controller.pipeline = StagedTakes(self.ledger)
+        stages.files.add(ident)
+        disk = p.CheckedCaptures(self.root, controller.j["source"], "m", "mcat")
+        directory = disk.directory / ident
+        directory.mkdir(parents=True)
+        manifest = {"seconds": 12, "metadata": {"id": ident, "catalogDetails": '{"trackId":"12345"}'}}
+        (directory / "capture.json").write_text(json.dumps(manifest))
+        stages.prepare_resume = disk.prepare_resume
+        controller.j.update(active={"sourceOnly": True, "pid": controller.j["source"], "token": "saved", "order": ids},
+                            pending=ids)
+        recorded = []
+        def record(active, track):
+            recorded.append(track["id"])
+            stages.files.add(track["id"])
+        def identify(track_id, store, *, recorded=False):
+            if not recorded and track_id == "alias" and store == "12345" and ident in self.ledger.done:
+                self.ledger.done.add(track_id)
+                return True
+            return False
+        controller.record, self.ledger.identify = record, identify
+        with patch.object(p, "catalog_song_id", side_effect=lambda t: "12345" if t["id"] == "alias" else None):
+            controller.run()
+        self.assertEqual(recorded, ["next"])
+        self.assertEqual(stages.conversions, [ident, "next"])
 
     def test_catalog_duplicate_waits_for_the_matching_queued_take(self):
         ids = ["a", "b", "duplicate", "c"]
