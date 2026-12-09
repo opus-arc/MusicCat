@@ -1428,7 +1428,7 @@ class Playlist:
         previous = self.j["failures"].get(ident, {})
         if isinstance(reason, ClippedCapture) and reason.playback_level:
             level = reason.playback_level
-            details["retryCaptureLevel"] = min(level, max(25, level * 3 // 4))
+            details["retryCaptureLevel"] = max(1, level * 3 // 4)
         elif "retryCaptureLevel" in previous:
             details["retryCaptureLevel"] = previous["retryCaptureLevel"]
         elif CLIPPED_TAKE in (message, previous.get("reason")):

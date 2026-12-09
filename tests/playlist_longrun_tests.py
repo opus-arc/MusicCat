@@ -137,6 +137,10 @@ class LongRunTests(unittest.TestCase):
         controller.record_failure("a", "download did not finish")
         level = controller.j["failures"]["a"]["retryCaptureLevel"]
         self.assertEqual(level, 41)
+        quieter = p.ClippedCapture()
+        quieter.playback_level = 25
+        controller.failed("a", quieter)
+        self.assertEqual(controller.j["failures"]["a"]["retryCaptureLevel"], 18)
         volume.prepare(maximum=level)
         volume.prepare(maximum=level)
         volume.restore()
