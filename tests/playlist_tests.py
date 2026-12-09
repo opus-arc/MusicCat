@@ -1,5 +1,6 @@
 """Fault and recovery checks for the managed playlist coordinator."""
 
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -515,6 +516,25 @@ class PlaylistTests(unittest.TestCase):
         self.assertIn((["b"], False), checks)
         self.assertEqual(self.ledger.calls, ["b", "a"])
 
+    @contextmanager
+    def simulated_download_timeout(self):
+        # Advance only the download poll clock so a busy test runner cannot time out a ready file.
+        elapsed = 0.0
+
+        class DownloadEvent(Event):
+            def wait(self, seconds):
+                nonlocal elapsed
+                elapsed += seconds
+                return self.is_set()
+
+        with (
+            patch.object(p, "DOWNLOAD_POLL", 1),
+            patch.object(p, "Event", DownloadEvent),
+            patch.object(p, "time", wraps=p.time) as clock,
+        ):
+            clock.monotonic.side_effect = lambda: elapsed
+            yield
+
     def test_native_download_finishing_after_timeout_releases_its_buffer_slot(self):
         ids = ["late", "a", "b", "c", "d", "e", "f"]
         c = self.controller(ids, 2)
@@ -538,7 +558,7 @@ class PlaylistTests(unittest.TestCase):
                 self.music("download", ids=["late"])  # The original native request completes.
 
         c.music, c.record = music, record
-        with patch.object(p, "DOWNLOAD_TIMEOUT", 0.05):
+        with self.simulated_download_timeout():
             c.run()
         expected = ["a", "b", "c", "late", "d", "e", "f"]
         self.assertEqual(self.ledger.calls, expected)
@@ -565,7 +585,7 @@ class PlaylistTests(unittest.TestCase):
                 return {"cancelled": args["id"]}
             return self.music(action, **args)
         c.music = music
-        with patch.object(p, "DOWNLOAD_TIMEOUT", 0.025):
+        with self.simulated_download_timeout():
             c.run()
         self.assertEqual(requests, ["stalled", "stalled", "next", "last", "stalled"])
         self.assertEqual(self.ledger.calls, ["next", "last", "stalled"])
