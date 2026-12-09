@@ -1292,6 +1292,29 @@ class DownloadWindow:
         self.plan = ids
         self.ready = {i: result for i, result in self.ready.items() if i in ids}
 
+    def use_existing_local(self, ident):
+        """Check only the requested track when every managed download slot is occupied."""
+        if ident in self.ready:
+            return isinstance(self.ready[ident], dict)
+        if ident in self.owned or (self.job and self.job[0] == ident):
+            return False
+        try:
+            track = self.status(ident)
+            signature = download_signature(track)
+            if not signature:
+                return False
+            identity = self.controller.file_identity(track["path"])
+            if self.cancel.wait(DOWNLOAD_POLL):
+                return False
+            track = self.status(ident)
+            if download_signature(track) != signature or self.controller.file_identity(track["path"]) != identity:
+                return False
+        except (OSError, RuntimeError, subprocess.SubprocessError):
+            return False
+        self.ready[ident] = track
+        print(f"Using an existing local Music file at the download limit: {ident}", flush=True)
+        return True
+
     def take(self, ident):
         if ident not in self.plan:
             self.plan.insert(0, ident)
@@ -1303,7 +1326,7 @@ class DownloadWindow:
             elif ident not in self.ready:
                 # pump may just have delivered an earlier transfer. Try scheduling once more.
                 self.pump()
-                if not self.job and ident not in self.ready:
+                if not self.job and ident not in self.ready and not self.use_existing_local(ident):
                     return None
         result = self.ready[ident]
         if isinstance(result, Exception):
@@ -1624,6 +1647,22 @@ class Playlist:
                 self.late_retries.append(ident)
         self.dispose_list("retiring")
 
+    def recoverable_capture_owners(self, checked):
+        active, retiring = self.j.get("active"), self.j.get("retiring")
+        if not active or len(checked) > self.batch or (retiring and retiring.get("token") == active.get("token")):
+            return {}
+        owners = {}
+        for buffer in (active, retiring):
+            if not buffer:
+                continue
+            members = buffer.get("order", [])
+            if (not buffer.get("sourceOnly") or buffer.get("pid") != self.j["source"] or not buffer.get("token")
+                    or not 0 < len(members) <= self.batch or len(set(members)) != len(members)
+                    or any(i in owners or (i not in self.positions and i not in self.j["owned"]) for i in members)):
+                return {}
+            owners.update(dict.fromkeys(members, buffer))
+        return owners if checked.issubset(owners) else {}
+
     def recover_captures(self):
         if not self.pipeline:
             return
@@ -1632,11 +1671,7 @@ class Playlist:
         hints = {job["id"]: job for job in self.j.get("waitingCaptures", [])}
         if saved.get("id"):
             hints[saved["id"]] = saved
-        active = self.j.get("active") or {}
-        members = active.get("order", [])
-        overlap = (active.get("sourceOnly") and active.get("pid") == self.j["source"] and not self.j.get("retiring")
-                   and len(checked) < self.batch and len(members) <= self.batch and checked.issubset(members)
-                   and all(i in self.positions or i in self.j["owned"] for i in members))
+        owners = self.recoverable_capture_owners(checked)
         recovered = []
         # A worker can checkpoint audio just before the controller journals the handoff.
         order = dict.fromkeys([saved.get("id"), *hints, *(self.j.get("retiring") or {}).get("order", []),
@@ -1652,8 +1687,8 @@ class Playlist:
             hint = hints.get(ident, {})
             seconds, captured_store = self.pipeline.prepare_resume(ident)
             store = hint.get("catalog") or captured_store
-            if overlap:
-                recovered.append(dict(id=ident, catalog=store, seconds=seconds, active=active))
+            if owners:
+                recovered.append(dict(id=ident, catalog=store, seconds=seconds, active=owners[ident]))
             else:
                 self.start_processing(ident, store, seconds, None)
                 self.finish_processing()
@@ -1661,7 +1696,7 @@ class Playlist:
             first, *rest = recovered
             self.waiting_captures.extend(rest)
             self.save_waiting_captures()
-            self.start_processing(first["id"], first["catalog"], first["seconds"], active)
+            self.start_processing(first["id"], first["catalog"], first["seconds"], first["active"])
             return
         self.j.pop("processing", None)
         self.j.pop("waitingCaptures", None)
@@ -1963,8 +1998,10 @@ class Playlist:
         promoted = set()
         while pending or resume_batch:
             free = self.batch - len(self.j["owned"])
-            while (not resume_batch and self.processing and free <= 0 and pending
+            while (not resume_batch and free <= 0 and pending
                    and pending[0] not in self.j["owned"]):
+                if self.downloads.use_existing_local(pending[0]) or not self.processing:
+                    break
                 self.finish_processing()
                 free = self.batch - len(self.j["owned"])
             reuse = None
@@ -1973,8 +2010,7 @@ class Playlist:
                 pending = deque(i for i in pending if i not in ids)
                 reuse = self.j["active"]
             elif free <= 0:
-                # Finish already-held downloads before admitting another batch.
-                held = [i for i in pending if i in self.j["owned"]]
+                held = [i for i in pending if i in self.j["owned"] or isinstance(self.downloads.ready.get(i), dict)]
                 ids = ([i for i in held if not self.silent_retry(i)] or held)[: self.batch]
                 if not ids:
                     break

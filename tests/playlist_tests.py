@@ -292,6 +292,46 @@ class PlaylistTests(unittest.TestCase):
         self.assertEqual(stages.conversions, ids)
         self.assertEqual(self.music.removed, ids)
 
+    def test_resume_overlapping_local_buffers_keeps_converting_during_capture(self):
+        ids = ["old", "saved", "next"]
+        c = self.controller(ids, 3)
+        stages = c.pipeline = StagedTakes(self.ledger)
+        self.music("download", ids=ids[:2])
+        stages.files.update(ids[:2])
+        for ident in ids[:2]:
+            c.j["owned"][ident] = {"path": str(self.music.paths[ident])}
+        source = {"sourceOnly": True, "pid": c.j["source"]}
+        c.j.update(retiring=dict(source, token="previous", order=["old"]),
+                   active=dict(source, token="current", order=["saved", "next"]),
+                   processing={"id": "old", "seconds": 12, "catalog": None},
+                   waitingCaptures=[{"id": "saved", "seconds": 12, "catalog": None}], pending=ids)
+        captures = []
+
+        def record(_, track):
+            captures.append((track["id"], stages.worker))
+            stages.files.add(track["id"])
+
+        c.record = record
+        c.run()
+        self.assertEqual(captures, [("next", "old")])
+        self.assertEqual(stages.conversions, ids)
+        self.assertEqual(self.music.removed, ids)
+        self.assertFalse(stages.files or c.j["retiring"])
+
+    def test_resumed_conversion_requires_unambiguous_source_and_buffer_ownership(self):
+        c = self.controller(["old", "now", "later"], 2)
+        source = {"sourceOnly": True, "pid": c.j["source"]}
+        c.j["active"] = dict(source, token="current", order=["now"])
+        previous = dict(source, token="previous", order=["old"])
+        for change in ({"sourceOnly": False}, {"pid": "other"}, {"order": ["old", "now"]}, {"token": "current"}):
+            with self.subTest(change=change):
+                c.j["retiring"] = dict(previous, **change)
+                self.assertFalse(c.recoverable_capture_owners({"old", "now"}))
+        c.j["retiring"] = previous
+        self.assertFalse(c.recoverable_capture_owners({"later"}))
+        self.assertFalse(c.recoverable_capture_owners({"old", "now", "later"}))
+        self.assertIs(c.recoverable_capture_owners({"old", "now"})["old"], previous)
+
     def test_unjournaled_capture_uses_its_manifest_catalog_id_before_recording_an_alias(self):
         ident = "0123456789ABCDEF"
         ids = [ident, "alias", "next"]
@@ -591,6 +631,69 @@ class PlaylistTests(unittest.TestCase):
         self.assertEqual(self.music.max_owned, 10)
         self.assertEqual(self.music.removed, ids)
         self.assertFalse(c.j["owned"] or self.music.created)
+
+    def test_full_download_window_plays_existing_file_in_source_order(self):
+        for resumed in (False, True):
+            with self.subTest(resumed=resumed):
+                ids = ["local", "held"]
+                c = self.controller(ids, 1)
+                self.music("download", ids=ids)
+                original = self.music.paths["local"]
+                c.j["owned"]["held"] = {"path": str(self.music.paths["held"])}
+                if resumed:
+                    c.j["active"] = {"pid": c.j["source"], "token": "resume", "sourceOnly": True,
+                                     "order": ["local"]}
+                c.save()
+                self.ledger.calls.clear()
+                self.ledger.done.clear()
+                self.music.removed.clear()
+                c.run()
+                self.assertEqual(self.ledger.calls, ids)
+                self.assertEqual(self.music.removed, ["held"])
+                self.assertTrue(original.is_file())
+                self.assertFalse(c.j["owned"])
+
+    def test_saturated_window_only_reads_stable_local_files(self):
+        c = self.controller(["local", "held"], 1)
+        self.music("download", ids=["held"])
+        c.j["owned"]["held"] = {"path": str(self.music.paths["held"])}
+        with p.ThreadPoolExecutor(max_workers=1) as pool:
+            window = p.DownloadWindow(c, pool)
+            window.set_plan(["local"])
+            self.assertIsNone(window.take("local"))
+            self.assertNotIn("local", self.music.paths)
+            self.music("download", ids=["local"])
+            original = self.music.paths["local"]
+            def replace_before_confirmation(_):
+                replacement = original.with_suffix(".replacement")
+                replacement.write_bytes(original.read_bytes())
+                os.utime(replacement, ns=(original.stat().st_atime_ns, original.stat().st_mtime_ns))
+                replacement.replace(original)
+                return False
+            with patch.object(window.cancel, "wait", side_effect=replace_before_confirmation) as confirm:
+                self.assertIsNone(window.take("local"))
+                confirm.assert_called_once()
+            original.write_bytes(b"partial")
+            self.assertIsNone(window.take("local"))
+            self.assertEqual(set(c.j["owned"]), {"held"})
+
+    def test_next_local_track_records_while_previous_conversion_holds_the_last_download_slot(self):
+        c = self.controller(["a", "local", "held"], 2)
+        self.music("download", ids=["local", "held"])
+        c.j["owned"]["held"] = {"path": str(self.music.paths["held"])}
+        stages = c.pipeline = StagedTakes(self.ledger)
+        captures = []
+
+        def record(_, track):
+            captures.append((track["id"], stages.worker))
+            stages.files.add(track["id"])
+
+        c.record = record
+        c.run()
+        self.assertEqual(captures[:2], [("a", None), ("local", "a")])
+        self.assertEqual(self.music.removed, ["a", "held"])
+        self.assertTrue(self.music.paths["local"].exists())
+        self.assertEqual(self.music.max_owned, 2)
 
     def test_invalid_duration_in_lookahead_defers_only_that_track(self):
         c = self.controller(["a", "bad", "b"], 10)

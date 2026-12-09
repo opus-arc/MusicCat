@@ -48,7 +48,9 @@ can record the next track while one offline worker finishes the previous take.
 The recorder checks the audio and saves it with its metadata, artwork and
 SHA-256 before handing it off. Each Music download stays on disk until the
 required outputs verify. MusicCat removes verified downloads between tracks
-and audits each buffer. When resuming an older version's run, MusicCat removes
+and audits each buffer. At the download limit, MusicCat can still record the next
+track if Music already has a complete, stable local copy. That copy stays in
+your library. When resuming an older version's run, MusicCat removes
 the temporary Music playlists recorded in that run's journal after finishing their work.
 
 Checked audio is temporary and lives under
