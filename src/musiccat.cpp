@@ -779,7 +779,7 @@ void Logger::write(const char* level, const std::string& message) {
     const std::string line = "[" + timestamp() + "] [" + level + "] " + message;
     std::ofstream output(path_, std::ios::app);
     output << line << '\n';
-    if (std::string(level) == "info") std::cout << message << '\n';
+    if (std::string(level) == "info") std::cout << message << std::endl;
     else std::cerr << "[" << level << "] " << message << '\n';
 }
 
@@ -2407,10 +2407,12 @@ bool run_service(const Config& config, Logger& logger, bool stop_after_first_att
     }
 
     if (service_error) {
-        logger.error("MusicCat stopped because recording or post-processing failed.");
+        logger.error(expected_id.empty() ? "MusicCat stopped because recording or post-processing failed."
+                                         : "Recording or processing failed for playlist track " + expected_id + ".");
         std::rethrow_exception(service_error);
     }
-    logger.info("MusicCat stopped cleanly.");
+    logger.info(expected_id.empty() ? "MusicCat stopped cleanly."
+                                    : "Finished capture worker for playlist track " + expected_id + ".");
     return input_complete;
 }
 

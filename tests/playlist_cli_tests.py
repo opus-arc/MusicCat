@@ -2,9 +2,11 @@
 
 import os
 from pathlib import Path
+import select
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 
@@ -13,6 +15,31 @@ NAME = "Piano practice"
 
 
 class PlaylistCLI(unittest.TestCase):
+    def test_redirected_progress_is_visible_during_work(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name in ("sox", "ffprobe"):
+                (root / name).symlink_to("/usr/bin/false")
+            gate = root / "continue"
+            os.mkfifo(gate)
+            ffmpeg = root / "ffmpeg"
+            ffmpeg.write_text('#!/bin/sh\n: > "$HOME/probing"\nread -r line < "$HOME/continue"\nexit 1\n')
+            ffmpeg.chmod(0o700)
+            env = dict(os.environ, HOME=directory, PATH=directory)
+            with gate.open("r+b", buffering=0) as release, subprocess.Popen(
+                [BINARY, "--test"], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            ) as proc:
+                try:
+                    deadline = time.monotonic() + 5
+                    while not (root / "probing").exists() and time.monotonic() < deadline and proc.poll() is None:
+                        time.sleep(0.02)
+                    self.assertTrue((root / "probing").exists())
+                    self.assertTrue(select.select([proc.stdout], [], [], 1)[0], "progress buffered until exit")
+                    self.assertIn(b"Running MusicCat diagnostics", os.read(proc.stdout.fileno(), 8192))
+                finally:
+                    release.write(b"go\n")
+                    proc.communicate(timeout=5)
+
     def check_error(self, args, expected):
         with tempfile.TemporaryDirectory() as home:
             # Stop at the selected mode's first dependency check.
