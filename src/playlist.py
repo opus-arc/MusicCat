@@ -1518,6 +1518,22 @@ class Playlist:
         self.processing = dict(self.j["processing"], active=active, proc=self.pipeline.start(ident),
                                deadline=time.monotonic() + 4 * 3600)
 
+    def record_with_headroom_retry(self, active, track):
+        try:
+            return self.record(active, track)
+        except ClippedCapture as error:
+            if error.playback_level is None:
+                raise
+            ident = track["id"]
+            self.record_failure(ident, error)
+            self.save()
+            level = self.j["failures"][ident]["retryCaptureLevel"]
+            if level >= error.playback_level:
+                raise
+            print(f"Rejected clipped audio for {ident}. Retaking from the beginning at Music volume {level}.",
+                  flush=True)
+        return self.record(active, track)
+
     def finish_processing(self):
         job = self.processing
         if job is None:
@@ -1762,7 +1778,7 @@ class Playlist:
                                 if active.get("sourceOnly"):
                                     active["playbackID"] = ident
                                     self.save()
-                                self.record(active, track)
+                                self.record_with_headroom_retry(active, track)
                                 if active.pop("playbackID", None):
                                     self.save()
                             if self.pipeline and self.pipeline.ready(ident):

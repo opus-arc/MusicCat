@@ -335,6 +335,24 @@ class PlaylistTests(unittest.TestCase):
     def test_clipped_audio_retries_a_new_take_without_reconverting_the_same_audio(self):
         self.check_bad_take_retried(os.EX_IOERR)
 
+    def test_recorder_clipping_gets_one_lower_level_retake_before_the_next_piece(self):
+        controller = self.controller(["a", "b"], 2)
+        recorded = []
+        def record(active, track):
+            ident = track["id"]
+            ceiling = controller.j["failures"].get(ident, {}).get("retryCaptureLevel")
+            recorded.append((ident, ceiling))
+            if ident == "a" and len(recorded) <= 2:
+                self.assertIn(ident, self.music.paths)
+                error = p.ClippedCapture()
+                error.playback_level = ceiling or 55
+                raise error
+            self.ledger.done.add(ident)
+        controller.record = record
+        controller.run()
+        self.assertEqual(recorded, [("a", None), ("a", 41), ("b", None), ("a", 30)])
+        self.assertEqual(self.music.removed, ["b", "a"])
+
     def check_bad_take_retried(self, exit_code):
         ids = ["a", "b", "c"]
         c = self.controller(ids)

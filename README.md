@@ -167,8 +167,9 @@ When a managed playlist needs recording, mcat acknowledges Music's minimum-volum
 startup notice before accessing playback settings. It checks Music's own volume
 after arming the capture device. If Music is muted or its volume is zero, mcat restores the last audible
 level seen by the controller. It uses 55/100 when a run starts at zero to leave
-headroom at the recording input. A take rejected for digital clipping gets a fresh
-recording at a lower Music volume on retry. The run keeps that headroom for
+headroom at the recording input. When the recorder reports digital clipping, it can
+retry the track immediately at a lower Music volume. A second rejection defers
+the track for a fresh take later. The run keeps that headroom for
 subsequent tracks and still applies the full audio check to every recording. If Music
 is silenced, paused, or stopped early during managed playback, mcat discards
 that take and retries the same track from the beginning once before deferring
