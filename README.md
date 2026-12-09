@@ -156,14 +156,16 @@ pending. Download prefetch continues during the wait, and playback resumes when
 the input clears. A brief peak or an ordinary reverberation tail passes this check.
 
 Before accepting a take, mcat also checks the aligned audio for digital clipping
-in each original channel. A confirmed full-scale plateau rejects the take before
+in each original channel. An explicit SoX clipped-sample warning or a confirmed
+full-scale plateau rejects the take before
 Transkun or archive publication. Managed playlists keep the source recording pending
 for a fresh take. Older staged audio receives the same check when processing resumes.
 
 When a managed playlist needs recording, mcat acknowledges Music's minimum-volume
 startup notice before accessing playback settings. It checks Music's own volume
 after arming the capture device. If Music is muted or its volume is zero, mcat restores the last audible
-level seen by the controller. It uses 75/100 when a run starts at zero. If Music
+level seen by the controller. It uses 55/100 when a run starts at zero to leave
+headroom at the recording input. If Music
 is silenced, paused, or stopped early during managed playback, mcat discards
 that take and retries the same track from the beginning once before deferring
 it to the playlist queue. After an early pause or stop, downloads continue through

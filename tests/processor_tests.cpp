@@ -307,6 +307,14 @@ void test_clipping(const std::filesystem::path& root, musiccat::Logger& logger) 
     }
     require(std::system(("ffmpeg -v error -y -f s16le -ar 48000 -ac 2 -i " + quote(pcm) +
                          " -c:a flac " + quote(audio)).c_str()) == 0, "encode clipping fixture");
+    const auto diagnostics = audio.string() + ".sox.log";
+    std::ofstream(diagnostics) << "sox WARN gain: clipped 0 samples\n";
+    require(!musiccat::capture_clipping_issue(audio, 1.0, 0.12, -12.0), "zero clipped samples");
+    std::ofstream(diagnostics) << "sox WARN gain: gain clipped 1 sample; decrease volume?\n";
+    auto warning = musiccat::capture_clipping_issue(audio, 1.0, 0.12, -12.0);
+    require(warning && warning->find("clipped samples: 1") != std::string::npos,
+            "an explicit one-sample overload rejects even when the final peak is below full scale");
+    fs::remove(diagnostics);
     require(!musiccat::capture_clipping_issue(audio, 1.0, 0.12),
             "ignore an isolated full-scale peak and clipping outside the aligned interval");
     auto issue = musiccat::capture_clipping_issue(audio, 1.0, 0.30);

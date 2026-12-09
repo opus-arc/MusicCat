@@ -22,6 +22,7 @@
 #include <map>
 #include <memory>
 #include <numeric>
+#include <regex>
 #include <sstream>
 #include <stdexcept>
 #include <string_view>
@@ -1445,7 +1446,23 @@ CaptureResult publish_capture(const Config& config, const ProcessingJob& job, Lo
 
 } // namespace
 
-std::optional<std::string> capture_clipping_issue(const std::filesystem::path& audio, double trim, double duration) {
+std::optional<std::string> capture_clipping_issue(const std::filesystem::path& audio, double trim,
+                                                  double duration, double peak_db) {
+    // A positive count from the recorder also catches a single truncated sample.
+    const std::filesystem::path diagnostics = audio.string() + ".sox.log";
+    if (std::filesystem::exists(diagnostics)) {
+        std::ifstream input(diagnostics);
+        static const std::regex clipped(R"( WARN [^:]+: .*?clipped ([1-9][0-9]*) samples?\b)");
+        for (std::string line; std::getline(input, line);) {
+            std::smatch match;
+            if (std::regex_search(line, match, clipped))
+                return "digital clipping reported by SoX (clipped samples: " + match[1].str() + ")";
+        }
+        if (!input.eof()) throw std::runtime_error("could not read the recording's SoX diagnostics");
+    }
+    // volumedetect rounds to 0.1 dB. Only its highest bin can contain a digital rail.
+    if (peak_db < -0.05) return std::nullopt;
+
     // Inspect original channels at their native rate. Summing channels or resampling can hide rail plateaus.
     const auto* path = reinterpret_cast<const UInt8*>(audio.c_str());
     CFURLRef url = CFURLCreateFromFileSystemRepresentation(nullptr, path, audio.native().size(), false);
@@ -1627,13 +1644,10 @@ void Processor::process(ProcessingJob job) {
         reject("near-silent interval covers at least 90% of the recording and 60 seconds");
         return;
     }
-    // volumedetect rounds to 0.1 dB. Only its top bin can contain a digital rail.
-    if (peak_db >= -0.05) {
-        if (auto issue = capture_clipping_issue(job.raw_flac, leading_trim, target_duration)) {
-            reject(*issue);
-            if (!job.checkpoint.empty()) throw ClippedCapture(*issue);
-            return;
-        }
+    if (auto issue = capture_clipping_issue(job.raw_flac, leading_trim, target_duration, peak_db)) {
+        reject(*issue);
+        if (!job.checkpoint.empty()) throw ClippedCapture(*issue);
+        return;
     }
     job.clipping_checked = true;
     logger_.info("Audio QC: " + std::to_string(effective_duration) + " s, mean " +

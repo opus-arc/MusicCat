@@ -106,6 +106,19 @@ class LongRunTests(unittest.TestCase):
         self.assertEqual(state, {"level": 37, "muted": False})
         self.assertFalse(receipt.exists())
 
+    def test_initial_zero_volume_uses_recording_headroom_and_restores_the_previous_setting(self):
+        state = {"level": 0, "muted": False}
+        def music(action, **args):
+            self.assertEqual(action, "captureVolume")
+            if args.get("expected") == state:
+                state.update(args["target"])
+            return state.copy()
+        volume = p.CaptureVolume(music, self.root / "capture-volume.json")
+        volume.prepare()
+        self.assertEqual(state, {"level": 55, "muted": False})
+        volume.restore()
+        self.assertEqual(state, {"level": 0, "muted": False})
+
     def test_idle_input_distinguishes_sustained_clipping_from_an_isolated_peak(self):
         quiet = struct.pack("<h", 80) * 1024
         clipped = struct.pack("<hh", 32767, -32768) * 512

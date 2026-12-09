@@ -18,7 +18,7 @@
 
 namespace musiccat {
 
-inline constexpr const char* kVersion = "0.5.27";
+inline constexpr const char* kVersion = "0.5.28";
 
 struct Metadata {
     std::string id;
@@ -214,7 +214,8 @@ class ClippedCapture : public std::runtime_error {
 public:
     using std::runtime_error::runtime_error;
 };
-std::optional<std::string> capture_clipping_issue(const std::filesystem::path& audio, double trim, double duration);
+std::optional<std::string> capture_clipping_issue(const std::filesystem::path& audio, double trim, double duration,
+                                                   double peak_db = 0.0);
 enum class CaptureResult { processed, no_midi_notes };
 CaptureResult finish_checked_capture(const Config& config, const std::filesystem::path& checkpoint,
                             const std::string& id, Logger& logger);

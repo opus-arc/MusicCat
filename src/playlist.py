@@ -838,7 +838,8 @@ class CaptureVolume:
     def __init__(self, music, receipt):
         self.music = music
         self.receipt = receipt
-        self.last_audible = 75
+        # Leave headroom before the virtual input is converted to integer PCM.
+        self.last_audible = 55
 
     def prepare(self, previous=None):
         if previous is None:
