@@ -1645,8 +1645,11 @@ class Playlist:
         def unresolved(ident):
             return (ident in self.j["owned"] and not self.j["owned"][ident].get("path")
                     or window.job is not None and window.job[0] == ident)
+        # A deferred ID may recur while its checked audio is still converting.
+        # take() can request it on demand if that conversion fails.
+        converting = self.processing["id"] if self.processing else None
         window.set_plan([i for i in batch_ids + ahead if i not in self.library.local_errors
-                         and (unresolved(i) or not self.library.verify(i))])
+                         and (unresolved(i) or (i != converting and not self.library.verify(i)))])
         deferred = []
         for ident in batch_ids:
             if self.processing and (self.processing["proc"].poll() is not None or self.batch == 1

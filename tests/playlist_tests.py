@@ -189,6 +189,37 @@ class PlaylistTests(unittest.TestCase):
         self.assertLessEqual(self.music.max_owned, 2)
         self.assertFalse(stages.files or self.music.buffers or c.j["owned"] or c.j["pending"])
 
+    def test_pending_retry_does_not_prefetch_an_already_converting_take(self):
+        ids = ["retry", "next", "later"]
+        c = self.controller(ids, 3)
+        stages = c.pipeline = StagedTakes(self.ledger)
+        requested = []
+
+        def music(action, **args):
+            if action == "download":
+                requested.extend(args["ids"])
+            return self.music(action, **args)
+
+        def record(active, track):
+            if track["id"] == "next":
+                self.fill_window(c, list(c.downloads.plan))
+            stages.files.add(track["id"])
+
+        c.music, c.record = music, record
+        with p.ThreadPoolExecutor(max_workers=1) as pool:
+            c.downloads = p.DownloadWindow(c, pool)
+            c.run_batch(["retry"], ["next", "later"])
+            # A previously deferred ID can also appear in the next batch while
+            # its checked take is finishing from the previous one.
+            self.assertEqual(stages.worker, "retry")
+            with patch.object(stages, "poll", return_value=0):
+                c.run_batch(["next", "later", "retry"], [])
+
+        self.assertEqual(requested, ids)
+        self.assertEqual(stages.conversions, ids)
+        self.assertEqual(self.music.removed, ids)
+        self.assertFalse(c.j["owned"])
+
     def test_interrupted_overlap_resumes_both_checked_takes_without_playback(self):
         ids = ["a", "b", "c"]
         c = self.controller(ids)
