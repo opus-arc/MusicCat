@@ -1832,8 +1832,8 @@ class Playlist:
         for ident in batch_ids:
             while self.processing and self.processing["proc"].poll() is not None:
                 self.finish_processing()
-            # A restored take from this buffer already has an owner that will verify and retire it.
-            if any(job["id"] == ident and job["active"] is active for job in self.conversion_jobs()):
+            # An active or retiring buffer will settle its own checked take, including failures.
+            if any(job["id"] == ident and job["active"] is not None for job in self.conversion_jobs()):
                 window.retire(ident)
                 continue
             self.wait_for_conversion("id", ident)
@@ -2038,8 +2038,11 @@ class Playlist:
             self.last_error.clear()
             deferred = self.run_batch(ids, list(islice(pending, self.batch)), reuse) or []
             pending.extendleft(reversed(deferred))
+            # A successful capture can still carry the earlier download error until its MIDI verifies.
+            settling = {job["id"] for job in self.conversion_jobs() if job["active"] is not None}
             for i in dict.fromkeys(ids + self.late_retries):
-                if i not in deferred and i in self.j["failures"] and self.tries.get(i, 0) < 3 and i not in pending:
+                if (i not in deferred and i not in settling and i in self.j["failures"]
+                        and self.tries.get(i, 0) < 3 and i not in pending):
                     pending.append(i)
             self.late_retries.clear()
             self.j["pending"] = list(pending)

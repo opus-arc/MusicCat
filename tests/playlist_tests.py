@@ -244,6 +244,70 @@ class PlaylistTests(unittest.TestCase):
         self.assertLessEqual(self.music.max_owned, 4)
         self.assertFalse(stages.files or controller.j.get("waitingCaptures"))
 
+    def test_old_download_failure_does_not_promote_a_checked_take_to_the_next_batch(self):
+        ids = ["old", "second", "third", "retry", "next", "last"]
+        c = self.controller(ids, 4)
+        stages = c.pipeline = StagedTakes(self.ledger)
+        c.j["failures"]["retry"] = {"reason": "earlier download failed", "attemptsThisRun": 1}
+        recording = []
+
+        def record(active, track):
+            ident = track["id"]
+            recording.append(ident)
+            if ident == "next":
+                self.assertNotIn("retry", active["order"])
+                self.assertIn("retry", stages.files)
+            stages.files.add(ident)
+
+        c.record = record
+        c.run()
+        self.assertEqual(recording, ids)
+        self.assertEqual(stages.conversions, ids)
+        self.assertEqual(self.music.removed, ids)
+        self.assertFalse(c.j["failures"] or c.j["owned"])
+
+    def test_repeated_id_at_head_of_saved_batch_does_not_wait_for_the_previous_batch(self):
+        ids = ["old", "retry", "next", "last"]
+        c = self.controller(ids, 4)
+        stages = c.pipeline = StagedTakes(self.ledger)
+        captured = []
+
+        def record(_, track):
+            ident = track["id"]
+            captured.append(ident)
+            if ident == "next":
+                self.assertEqual(stages.worker, "old")
+                self.assertIn("retry", stages.files)
+            stages.files.add(ident)
+
+        c.record = record
+        with p.ThreadPoolExecutor(max_workers=1) as pool:
+            c.downloads = p.DownloadWindow(c, pool)
+            c.run_batch(["old", "retry"], ["next", "last"])
+            c.run_batch(["retry", "next", "last"], [])
+        self.assertEqual(captured, ids)
+        self.assertEqual(stages.conversions, ids)
+        self.assertEqual(self.music.removed, ids)
+
+    def test_checked_retry_that_fails_conversion_still_gets_a_fresh_take(self):
+        ids = ["old", "second", "third", "retry", "next", "last"]
+        c = self.controller(ids, 4)
+        stages = c.pipeline = StagedTakes(self.ledger)
+        c.j["failures"]["retry"] = {"reason": "earlier download failed"}
+        stages.failures["retry"] = 2
+        captured = []
+
+        def record(_, track):
+            captured.append(track["id"])
+            stages.files.add(track["id"])
+
+        c.record = record
+        c.run()
+        self.assertEqual(captured, [*ids, "retry"])
+        self.assertEqual(stages.conversions.count("retry"), 3)
+        self.assertEqual(set(self.music.removed), set(ids))
+        self.assertFalse(c.j["pending"] or c.j["failures"] or stages.files)
+
     def test_restart_recovers_waiting_captures_and_unjournaled_last_take_in_order(self):
         ids = ["z", "q", "b", "a", "f"]
         controller = self.controller(ids, 4)
