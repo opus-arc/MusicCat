@@ -1608,6 +1608,12 @@ class Playlist:
         hints = {job["id"]: job for job in self.j.get("waitingCaptures", [])}
         if saved.get("id"):
             hints[saved["id"]] = saved
+        active = self.j.get("active") or {}
+        members = active.get("order", [])
+        overlap = (active.get("sourceOnly") and active.get("pid") == self.j["source"] and not self.j.get("retiring")
+                   and len(checked) < self.batch and len(members) <= self.batch and checked.issubset(members)
+                   and all(i in self.positions or i in self.j["owned"] for i in members))
+        recovered = []
         # A worker can checkpoint audio just before the controller journals the handoff.
         order = dict.fromkeys([saved.get("id"), *hints, *(self.j.get("retiring") or {}).get("order", []),
                                *(self.j.get("active") or {}).get("order", []), *sorted(checked)])
@@ -1621,8 +1627,17 @@ class Playlist:
             print(f"Resuming verified audio without playback: {ident}", flush=True)
             hint = hints.get(ident, {})
             seconds = self.pipeline.prepare_resume(ident)
-            self.start_processing(ident, hint.get("catalog"), seconds, None)
-            self.finish_processing()
+            if overlap:
+                recovered.append(dict(id=ident, catalog=hint.get("catalog"), seconds=seconds, active=active))
+            else:
+                self.start_processing(ident, hint.get("catalog"), seconds, None)
+                self.finish_processing()
+        if recovered:
+            first, *rest = recovered
+            self.waiting_captures.extend(rest)
+            self.save_waiting_captures()
+            self.start_processing(first["id"], first["catalog"], first["seconds"], active)
+            return
         self.j.pop("processing", None)
         self.j.pop("waitingCaptures", None)
         old = self.j.get("retiring")
@@ -1747,6 +1762,10 @@ class Playlist:
         for ident in batch_ids:
             while self.processing and self.processing["proc"].poll() is not None:
                 self.finish_processing()
+            # A restored take from this buffer already has an owner that will verify and retire it.
+            if any(job["id"] == ident and job["active"] is active for job in self.conversion_jobs()):
+                window.retire(ident)
+                continue
             self.wait_for_conversion("id", ident)
             valid = self.library.verify(ident, rebuild=True)
             cleanup_pending = ident in self.j["owned"]

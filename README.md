@@ -53,7 +53,8 @@ the temporary Music playlists recorded in that run's journal after finishing the
 
 Checked audio is temporary and lives under
 `<output>/.mcat-queues/<playlist ID>-<mode>.captures/`. Rerunning the same
-command processes these takes in queue order before resuming playback. While
+command resumes these takes in queue order. If the saved buffer has room,
+conversion can resume alongside the next recording. While
 one long take is being transcribed, subsequent recordings can queue on disk
 up to the configured buffer size, including the take being transcribed.
 Recording waits when those slots fill or when the disk needs space for conversion. A one-track buffer

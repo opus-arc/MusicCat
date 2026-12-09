@@ -269,6 +269,29 @@ class PlaylistTests(unittest.TestCase):
         self.assertEqual(self.music.removed, ids)
         self.assertFalse(stages.files or resumed.j.get("waitingCaptures"))
 
+    def test_restored_long_conversion_runs_while_next_unrecorded_piece_plays(self):
+        ids = ["long", "short", "next", "last"]
+        controller = self.controller(ids, 4)
+        stages = controller.pipeline = StagedTakes(self.ledger)
+        for ident in ids[:2]:
+            self.music("download", ids=[ident])
+            controller.j["owned"][ident] = {"path": str(self.music.paths[ident])}
+        stages.files.update(ids[:2])
+        controller.j.update(active={"sourceOnly": True, "pid": controller.j["source"], "token": "saved", "order": ids},
+                            processing={"id": "long", "catalog": None, "seconds": 1200}, pending=ids)
+        controller.save()
+        resumed = self.controller(ids, 4)
+        resumed.pipeline = stages
+        captures = []
+        def record(active, track):
+            captures.append((track["id"], stages.worker))
+            stages.files.add(track["id"])
+        resumed.record = record
+        resumed.run()
+        self.assertEqual(captures, [("next", "long"), ("last", "long")])
+        self.assertEqual(stages.conversions, ids)
+        self.assertEqual(self.music.removed, ids)
+
     def test_catalog_duplicate_waits_for_the_matching_queued_take(self):
         ids = ["a", "b", "duplicate", "c"]
         controller = self.controller(ids, 4)
