@@ -109,19 +109,26 @@ function run(argv) {
             playlists: {whose: () => () => [list]}};
         const text = v => ({role: () => "AXStaticText", value: () => v});
         function row(owned) {
-            return {role: () => "AXRow", entireContents: () => [
+            const contents = () => [
                 text(owned && !options.other ? label : "Different/Release/Artist"),
-                text(owned && options.progress ? "23%" : ""),
+                text(owned && options.progress ? "23%" : owned && options.waiting ? "正在等待" : ""),
                 {role: () => "AXButton", enabled: () => true,
                  description: () => owned && clicked && !options.unchanged ? "继续" : "取消",
-                 click: () => { if (owned) ++clicked; else ++wrong; }}]};
+                 click: () => { if (owned) ++clicked; else ++wrong; }}];
+            return {uiElements: [{uiElements: contents}]};
         }
+        const rows = [row(false), row(true)];
+        rows.uiElements = [{staticTexts: {value: () => {
+            if (clicked && options.stale && !uncertain++) { const e = Error("stale"); e.errorNumber = -1728; throw e; }
+            const values = rows.map(r => r.uiElements[0].uiElements().filter(c => c.role() === "AXStaticText").map(c => c.value()));
+            if (clicked && options.removed) values.pop();
+            if (clicked && options.hidden) values[1] = [];
+            return values;
+        }}}];
         const win = {name: () => "活动", subrole: () => "AXStandardWindow", sheets: () => [],
-            entireContents: () => {
-                if (clicked && options.stale && !uncertain++) { const e = Error("stale"); e.errorNumber = -1728; throw e; }
-                if (clicked && options.missingTable) return [];
-                return [{role: () => "AXTable"}, row(false), row(true)];
-            }, buttons: () => [{subrole: () => "AXCloseButton", click: () => { open = false; }}]};
+            scrollAreas: [{tables: () => clicked && options.missingTable ? [] : [{rows}]}],
+            buttons: () => [{name: () => options.paused ? "继续下载" : "暂停下载", subrole: () => null},
+                {name: () => null, subrole: () => "AXCloseButton", click: () => { open = false; }}]};
         const app = {windows: () => open ? [win] : [], menuBars: [{menuBarItems: () => [{name: () => "窗口",
             menus: [{menuItems: () => [{name: () => "活动", enabled: () => true, click: () => { open = true; }}]}]}]}]};
         const invoke = bridge(n => n === "Music" ? music : {applicationProcesses: {byName: () => app}}, () => {}, {});
@@ -135,7 +142,11 @@ function run(argv) {
     checkStalled({other: true}, 0, false);
     checkStalled({ambiguous: true}, 0, false);
     checkStalled({playing: true}, 0, false);
-    checkStalled({open: true}, 0, false);
+    checkStalled({open: true}, 1, true);
+    checkStalled({open: true, paused: true}, 0, false);
+    checkStalled({open: true, waiting: true}, 0, false);
+    checkStalled({open: true, removed: true}, 1, true);
+    checkStalled({open: true, hidden: true}, 1, false);
     checkStalled({unchanged: true}, 1, false);
     checkStalled({local: true}, 1, false);
     checkStalled({missingTable: true}, 1, false);

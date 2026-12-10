@@ -222,30 +222,44 @@ function run(argv) {
         const app = Application("System Events").applicationProcesses.byName("Music");
         const names = ["Activity", "活动", "活動", "アクティビティ"];
         const activity = () => app.windows().find(w => names.includes(w.name()));
-        if (dialogs(app).length || activity()) return null;
-        const bar = app.menuBars[0].menuBarItems().find(b => ["Window", "窗口", "視窗", "ウインドウ"].includes(b.name()));
-        if (!bar) return null;
-        const items = bar.menus[0].menuItems().filter(i => names.includes(i.name()) && i.enabled());
-        if (items.length !== 1) return null;
+        if (dialogs(app).length) return null;
+        const existing = activity();
+        if (!existing) {
+            const bar = app.menuBars[0].menuBarItems().find(b => ["Window", "窗口", "視窗", "ウインドウ"].includes(b.name()));
+            if (!bar) return null;
+            const items = bar.menus[0].menuItems().filter(i => names.includes(i.name()) && i.enabled());
+            if (items.length !== 1) return null;
+            items[0].click();
+        }
+        const sameLabel = text => typeof text === "string" && text.normalize("NFC") === label;
+        const rowMatches = cells => cells.some(c => c.role() === "AXStaticText" && sameLabel(c.value()));
         function matchingRows(win) {
-            const contents = win.entireContents();
-            if (!contents.some(e => e.role() === "AXTable")) return null;
-            return contents.filter(e => e.role() === "AXRow").map(row => row.entireContents())
-                .filter(cells => cells.some(c => c.role() === "AXStaticText" && String(c.value()).normalize("NFC") === label));
+            if (win.scrollAreas.length !== 1) return null;
+            const tables = win.scrollAreas[0].tables();
+            if (tables.length !== 1) return null;
+            // A long-running session can leave hundreds of completed rows. Read their labels in one Apple event.
+            const rows = tables[0].rows, texts = rows.uiElements[0].staticTexts.value(), matches = [];
+            for (let i = 0; i < texts.length; ++i) {
+                if (!texts[i].some(sameLabel)) continue;
+                const cells = rows[i].uiElements[0].uiElements();
+                if (!rowMatches(cells)) return null;
+                matches.push(cells);
+            }
+            return {matches, count: texts.length};
         }
         const cancel = c => c.role() === "AXButton" && ["Cancel", "取消", "キャンセル"].includes(c.description());
-        items[0].click();
         try {
             for (let i = 0; i < 10 && !activity(); ++i) delay(0.15);
             const win = activity();
-            if (!win) return null;
-            const rows = matchingRows(win);
-            if (!rows || rows.length !== 1) return null;
-            const cells = rows[0], buttons = cells.filter(cancel);
+            if (!win || win.buttons().some(b => ["Resume Downloads", "继续下载", "恢复下载", "繼續下載", "恢復下載",
+                "ダウンロードを再開"].includes(b.name()))) return null;
+            const before = matchingRows(win);
+            if (!before || before.matches.length !== 1) return null;
+            const cells = before.matches[0], buttons = cells.filter(cancel);
             const busy = cells.some(c => c.role() === "AXProgressIndicator" || (c.role() === "AXStaticText" &&
                 c.value() && String(c.value()).normalize("NFC") !== label));
             if (busy || buttons.length !== 1 || !buttons[0].enabled() || !remote() ||
-                music.playerState() !== "stopped" || dialogs(app).length) return null;
+                music.playerState() !== "stopped" || dialogs(app).length || !rowMatches(cells)) return null;
             buttons[0].click();
             let clear = 0;
             for (let poll = 0; poll < 12; ++poll) {
@@ -255,9 +269,10 @@ function run(argv) {
                     if (!current || dialogs(app).length) return null;
                     const after = matchingRows(current);
                     if (!after) { clear = 0; continue; }
-                    const stopped = after.length === 1 && !after[0].some(cancel) && after[0].some(c =>
+                    const stopped = after.matches.length === 1 && !after.matches[0].some(cancel) && after.matches[0].some(c =>
                         c.role() === "AXButton" && ["Resume", "继续", "繼續", "再開"].includes(c.description()));
-                    clear = !after.length || stopped ? clear + 1 : 0;
+                    const removed = !after.matches.length && after.count === before.count - 1;
+                    clear = removed || stopped ? clear + 1 : 0;
                     if (clear >= 2 && remote()) return {cancelled: args.id};
                 } catch (e) {
                     if (![-1719, -1728].includes(e.errorNumber)) throw e;
@@ -266,7 +281,7 @@ function run(argv) {
             }
             return null;
         } finally {
-            const win = activity();
+            const win = !existing && activity();
             if (win) {
                 const close = win.buttons().filter(b => b.subrole() === "AXCloseButton");
                 if (close.length === 1) close[0].click();
